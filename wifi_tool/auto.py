@@ -472,6 +472,8 @@ async def run_ladder(
         left_seconds = [count / max(1.0, rate.hps) for count in left]
         plan = _plan_slices(available, left_seconds)
         share = plan[index]
+        if share <= 0:
+            break
         if on_stage is not None:
             on_stage(index, stage, share)
         outcome = run_stage(stage, share)
@@ -500,10 +502,13 @@ def _plan_slices(available: float, weights: Sequence[float]) -> List[float]:
     out: List[float] = []
     left = max(0.0, float(available))
     for need in weights:
-        if left <= 0:
+        need = max(float(need), 0.0)
+        if left <= 0 or need <= 0:
+            # A zero weight is a stage that has already run: it must not take
+            # the start-up floor away from the stage that is about to start.
             out.append(0.0)
             continue
-        share = min(max(float(need), 0.0), left)
+        share = min(need, left)
         share = max(share, min(MIN_STAGE_SECONDS, left))
         out.append(share)
         left -= share

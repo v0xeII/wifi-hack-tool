@@ -54,10 +54,76 @@ function Test-Admin {
     } catch { return $false }
 }
 
+# Windows 11 держит доступ классических приложений к списку Wi-Fi за переключателем
+# «Позволить классическим приложениям получать доступ к сведениям о местоположении».
+# Значение ConsentStore\location\NonPackaged в реестре без UI-переключателя не
+# срабатывает, поэтому щёлкаем тумблер в «Параметрах» через UI Automation.
+# Запускать надо из обычного (не повышенного) процесса — так и делаем до UAC.
+function Enable-LocationUi {
+    try {
+        Add-Type -AssemblyName UIAutomationClient
+        Add-Type -AssemblyName UIAutomationTypes
+    } catch { return -1 }
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $classicId = 'SystemSettings_CapabilityAccess_Location_ClassicGlobal_ToggleSwitch'
+    function Find-LocationWindow {
+        $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+        foreach ($w in $wins) {
+            if ($w.Current.ClassName -ne 'ApplicationFrameWindow') { continue }
+            try {
+                $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $classicId)
+                if ($null -ne $w.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)) { return $w }
+            } catch { }
+        }
+        return $null
+    }
+    $win = Find-LocationWindow
+    $opened = $false
+    if ($null -eq $win) {
+        try { Start-Process 'ms-settings:privacy-location' } catch { return -1 }
+        $opened = $true
+        $deadline = (Get-Date).AddSeconds(12)
+        while ((Get-Date) -lt $deadline -and $null -eq $win) {
+            Start-Sleep -Milliseconds 400
+            $win = Find-LocationWindow
+        }
+    }
+    if ($null -eq $win) { return -1 }
+    $ids = @(
+        'DialogToggle',
+        'SystemSettings_CapabilityAccess_Location_UserGlobal_ToggleSwitch',
+        $classicId
+    )
+    $changed = 0
+    foreach ($id in $ids) {
+        $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $id)
+        $el = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+        if ($null -eq $el) { continue }
+        try {
+            $pat = $el.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+            if ($null -ne $pat -and $pat.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+                $pat.Toggle()
+                Start-Sleep -Milliseconds 500
+                $changed++
+            }
+        } catch { }
+    }
+    if ($opened) {
+        try {
+            $wp = $win.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+            $wp.Close()
+        } catch { }
+    }
+    return $changed
+}
+
 # Само-перезапуск с UAC: дочерний процесс пишет setup.log, этот выводит его
 # после завершения, чтобы весь лог остался в исходном окне.
 if (-not $Check -and -not $NoElevate -and -not (Test-Admin)) {
     Write-Host 'Нужны права администратора (Npcap и настройки Windows).'
+    $uiChanged = Enable-LocationUi
+    if ($uiChanged -ge 0) { Write-Host 'Доступ к списку Wi-Fi в «Параметрах» проверен.' }
+    $env:WT_SETUP_LOCATION_UI = '1'
     Write-Host 'Подтвердите запрос UAC в появившемся окне...'
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'))
@@ -76,6 +142,9 @@ if (-not $Check -and -not $NoElevate -and -not (Test-Admin)) {
 }
 
 $isAdmin = Test-Admin
+if (-not $Check -and $env:WT_SETUP_LOCATION_UI -ne '1') {
+    $null = Enable-LocationUi
+}
 if (-not $Check) {
     try { [IO.File]::WriteAllText($script:LogPath, '', $script:Utf8NoBom) } catch { }
 }
@@ -378,14 +447,22 @@ function Ensure-Service {
 Ensure-Service 'lfsvc' 'Manual' 'Служба геолокации'
 Ensure-Service 'WlanSvc' 'Automatic' 'Служба WLAN'
 
-# Служба геолокации кэширует согласие — перезапуск подхватывает правки реестра.
+# Службы кэшируют согласие: без перезапуска WlanSvc netsh продолжает
+# возвращать «Отказано в доступе» даже после включения тумблера.
 if (-not $Check -and $isAdmin) {
-    try {
-        Restart-Service -Name 'lfsvc' -Force -ErrorAction Stop
-        Ok 'Служба геолокации перезапущена (согласие перечитано)'
-    } catch {
-        Note ('служба геолокации не перезапущена: ' + $_.Exception.Message)
+    foreach ($svc in @('lfsvc', 'WlanSvc')) {
+        try {
+            Restart-Service -Name $svc -Force -ErrorAction Stop
+            if ($svc -eq 'WlanSvc') {
+                Ok 'Служба WLAN перезапущена (согласие перечитано; Wi-Fi переподключится)'
+            } else {
+                Ok 'Служба геолокации перезапущена (согласие перечитано)'
+            }
+        } catch {
+            Note ('служба ' + $svc + ' не перезапущена: ' + $_.Exception.Message)
+        }
     }
+    Start-Sleep -Seconds 2
 }
 
 $wifiAdapters = @()

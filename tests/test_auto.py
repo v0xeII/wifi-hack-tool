@@ -430,6 +430,19 @@ class BudgetAllocationTests(unittest.IsolatedAsyncioTestCase):
         # whole point of measuring against the clock rather than the estimate.
         self.assertGreater(grants[2], shown[2])
 
+    def test_finished_stages_do_not_claim_the_startup_floor(self):
+        """Zero weight means the stage already ran and claims nothing.
+
+        With a few seconds left, an earlier completed stage used to take the
+        whole remainder as its start-up floor and the current stage was handed
+        a zero timeout (hashcat rejected it as "лимит времени должен быть
+        положительным числом").
+        """
+        shares = auto._plan_slices(5.0, [0.0, 100.0, 100.0])
+        self.assertEqual(shares[0], 0.0)
+        self.assertAlmostEqual(shares[1], 5.0)
+        self.assertEqual(shares[2], 0.0)
+
 
 class SavedKeyTests(unittest.TestCase):
     #: netsh repeats the label on every profile line, not just the first.
@@ -458,7 +471,7 @@ class SavedKeyTests(unittest.TestCase):
             self.assertEqual(profiles.find_key("Speedometer-Setup"), "12345678")
         # The list once, then the single matching profile -- not every profile.
         self.assertEqual(len(calls), 2, calls)
-        self.assertIn("name=Speedometer-Setup", calls[1])
+        self.assertIn('name="Speedometer-Setup"', calls[1])
 
     def test_find_key_is_empty_for_an_unknown_ssid(self):
         with patch.object(profiles, "_netsh", return_value=self.LISTING):
