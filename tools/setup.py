@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +32,9 @@ from wifi_tool.options import ensure_captures_dir, find_quick_wordlist  # noqa: 
 #: Npcap installs a driver, so it is never installed silently -- this exact
 #: command is what the user needs to copy when the step declines to run.
 _INSTALL_NPCAP = "uv run python tools/setup.py --npcap"
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+#: OpenCode CLI from npm; the project's agent files expect ``opencode`` in PATH.
+_OPENCODE_INSTALL = "npm install -g @opencode/cli"
 
 
 def _utf8() -> None:
@@ -52,13 +57,40 @@ def _rule(title: str) -> None:
     print(f"\n{title}\n{'-' * len(title)}")
 
 
-def _check_deps() -> bool:
-    """Report the Python packages, which uv owns rather than this script."""
+def _deps_state() -> tuple[bool, str]:
     try:
         import opentui  # noqa: F401
         import serial  # noqa: F401
     except ImportError as exc:
-        print(f"  [!] не хватает Python-пакета: {exc.name}")
+        return False, exc.name or "неизвестный пакет"
+    return True, ""
+
+
+def _check_deps(install: bool = False) -> bool:
+    """Report the Python packages; optionally run ``uv sync`` to fetch them.
+
+    When the script is started with bare ``python`` the packages may live only
+    in the project venv after ``uv sync``; this process cannot import them, but
+    the follow-up ``uv run wifi-tool`` will, so a successful sync still counts.
+    """
+    ok, missing = _deps_state()
+    if not ok and install:
+        uv = shutil.which("uv")
+        if uv:
+            print(f"  [..] нет пакета {missing} — запускаю: uv sync")
+            proc = subprocess.run([uv, "sync"], cwd=str(_PROJECT_ROOT))
+            if proc.returncode == 0:
+                print("  [OK] uv sync завершён")
+                ok, missing = _deps_state()
+                if not ok:
+                    print("  [OK] пакеты стоят в .venv проекта;")
+                    print("       запускайте приложение через: uv run wifi-tool")
+                    return True
+            else:
+                print(f"  [!!] uv sync завершился с кодом {proc.returncode}")
+                return False
+    if not ok:
+        print(f"  [!] не хватает Python-пакета: {missing}")
         print("      поставь их одной командой:")
         print("        uv sync")
         return False
@@ -68,6 +100,64 @@ def _check_deps() -> bool:
     print(f"  opentui {getattr(opentui, '__version__', '?')}  "
           f"pyserial {serial.__version__}")
     return True
+
+
+def _opencode_exe() -> str:
+    found = shutil.which("opencode")
+    if found:
+        return found
+    # npm's global prefix on Windows is often %APPDATA%\npm, which may be
+    # missing from the PATH of an already-open terminal.
+    npm_prefix = os.environ.get("APPDATA")
+    if npm_prefix:
+        for name in ("opencode.cmd", "opencode.exe", "opencode.ps1"):
+            candidate = Path(npm_prefix) / "npm" / name
+            if candidate.is_file():
+                return str(candidate)
+    return ""
+
+
+def _opencode_step(want_install: bool) -> bool:
+    """Report or install OpenCode CLI and the project's agent files.
+
+    The project keeps the agent definition in ``.opencode/agents`` and the
+    command in ``.opencode/commands``; both are ordinary repository files, so
+    this step only verifies they are present in this checkout.
+    """
+    exe = _opencode_exe()
+    if not exe and want_install:
+        npm = shutil.which("npm")
+        if not npm:
+            print("  [!!] npm не найден — поставьте Node.js или OpenCode вручную:")
+            print("       https://opencode.ai  (или: " + _OPENCODE_INSTALL + ")")
+            return False
+        print("  [..] ставлю OpenCode CLI: " + _OPENCODE_INSTALL)
+        proc = subprocess.run([npm, "install", "-g", "@opencode/cli"],
+                              cwd=str(_PROJECT_ROOT))
+        if proc.returncode != 0:
+            print(f"  [!!] npm завершился с кодом {proc.returncode}")
+            return False
+        exe = _opencode_exe()
+    if exe:
+        print(f"  [OK] opencode: {exe}")
+    else:
+        print("  [--] OpenCode CLI не найден в PATH")
+        print("       поставить: " + _OPENCODE_INSTALL)
+        print("       или скачать: https://opencode.ai/docs/")
+
+    agent_file = _PROJECT_ROOT / ".opencode" / "agents" / "wifi-auditor.md"
+    command_file = _PROJECT_ROOT / ".opencode" / "commands" / "wifi-audit.md"
+    files_ok = agent_file.is_file() and command_file.is_file()
+    if files_ok:
+        print("  [OK] агент: .opencode/agents/wifi-auditor.md")
+        print("  [OK] команда: .opencode/commands/wifi-audit.md")
+    else:
+        print("  [!!] в этом проекте нет .opencode/agents/wifi-auditor.md "
+              "или .opencode/commands/wifi-audit.md")
+    print("  Запуск агента: opencode run --agent wifi-auditor "
+          "\"протестируй все доступные сети и дай SSID и пароли\"")
+    print("  Или в TUI OpenCode: /wifi-audit")
+    return bool(exe and files_ok)
 
 
 def _check_words() -> None:
@@ -168,6 +258,9 @@ def main() -> int:
     parser.add_argument("--npcap", action="store_true",
                         help="поставить Npcap с поддержкой raw 802.11 (нужны права "
                              "администратора; окно установщика придётся подтвердить)")
+    parser.add_argument("--opencode", action="store_true",
+                        help="поставить OpenCode CLI (npm install -g @opencode/cli), "
+                             "если его нет в PATH")
     parser.add_argument("--force", action="store_true",
                         help="переустановить выбранное, даже если оно уже есть")
     args = parser.parse_args()
@@ -177,7 +270,7 @@ def main() -> int:
     print("=" * 40)
 
     _rule("1. Python-пакеты")
-    deps_ok = _check_deps()
+    deps_ok = _check_deps(install=not args.check)
 
     _rule("2. Внешние программы")
     if args.check:
@@ -217,11 +310,18 @@ def main() -> int:
     _rule("4. Npcap (захват рукопожатия)")
     _npcap_step(args.npcap)
 
-    _rule("5. Рабочие папки")
+    _rule("5. ИИ-агент (OpenCode)")
+    opencode_ok = _opencode_step(args.opencode)
+
+    _rule("6. Рабочие папки")
     _check_captures()
 
     _rule("Готово")
     print("  Запуск: uv run wifi-tool")
+    print("  Аудит агентом: uv run wifi-tool --agent --json")
+    if not opencode_ok:
+        print("  OpenCode: https://opencode.ai (поставить: "
+              "uv run python tools/setup.py --opencode)")
     if not deps_ok:
         print("  Сначала: uv sync")
     return 0 if deps_ok else 1

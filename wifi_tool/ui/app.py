@@ -29,6 +29,7 @@ from .screens.saved import SavedScreen
 from .screens.scan import ScanScreen
 from .screens.start import StartScreen
 from .screens.crack_form import CrackFormScreen, FilePickerScreen, CaptureTargetsScreen, MethodHelpScreen
+from .screens.finder import FinderScreen
 
 def _dispatch_key(event) -> None:
     if getattr(event, "event_type", "press") == "release":
@@ -95,6 +96,7 @@ def _cases() -> dict:
         "file_picker": FilePickerScreen,
         "capture_targets": CaptureTargetsScreen,
         "result": ResultScreen,
+        "finder": FinderScreen,
     }
 
 

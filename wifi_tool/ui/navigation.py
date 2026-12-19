@@ -23,6 +23,7 @@ LABELS = {
     "capture_targets": "Сеть из файла",
     "crack": "Подбор",
     "result": "Результат",
+    "finder": "Поиск устройства",
 }
 
 

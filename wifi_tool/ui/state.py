@@ -214,6 +214,18 @@ capture_targets: Signal = Signal([], name="capture_targets")
 capture_selected: Signal = Signal(0, name="capture_selected")
 capture_source: Signal = Signal("", name="capture_source")
 
+# Sound finder: follow one Wi-Fi device the board hears, like a metal detector.
+finder_devices: Signal = Signal([], name="finder_devices")
+finder_selected: Signal = Signal(0, name="finder_selected")
+finder_channel: Signal = Signal(0, name="finder_channel")
+finder_rssi: Signal = Signal(None, name="finder_rssi")
+finder_peak: Signal = Signal(None, name="finder_peak")
+finder_samples: Signal = Signal([], name="finder_samples")
+finder_running: Signal = Signal(False, name="finder_running")
+finder_scanning: Signal = Signal(False, name="finder_scanning")
+finder_status: Signal = Signal("", name="finder_status")
+finder_sound: Signal = Signal(True, name="finder_sound")
+
 
 def reset() -> None:
     """Reset all state back to a fresh scan screen.
@@ -285,6 +297,16 @@ def reset() -> None:
     form_advanced.set(False)
     form_error.set("")
     list_pages.set({})
+    finder_devices.set([])
+    finder_selected.set(0)
+    finder_channel.set(0)
+    finder_rssi.set(None)
+    finder_peak.set(None)
+    finder_samples.set([])
+    finder_running.set(False)
+    finder_scanning.set(False)
+    finder_status.set("")
+    finder_sound.set(True)
 
 
 def network_identity(network) -> str:

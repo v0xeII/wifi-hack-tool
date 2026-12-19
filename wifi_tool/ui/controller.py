@@ -1701,6 +1701,148 @@ def go_to_scan() -> None:
         request_rescan()
 
 
+# --- sound finder ----------------------------------------------------------
+
+
+#: Set to stop the streaming board command; the reader thread watches it.
+_finder_stop = threading.Event()
+
+
+def open_finder() -> None:
+    """Open the sound finder for the network selected on the scan screen."""
+    network = state.selected_network()
+    channel = getattr(network, "channel", 0) or 0
+    if channel <= 0:
+        state.finder_status.set("Сначала выбери сеть: нужен её канал")
+        channel = 0
+    state.finder_channel.set(channel)
+    state.finder_devices.set([])
+    state.finder_selected.set(0)
+    state.finder_rssi.set(None)
+    state.finder_peak.set(None)
+    state.finder_samples.set([])
+    state.finder_running.set(False)
+    state.finder_scanning.set(False)
+    state.finder_status.set("")
+    state.finder_sound.set(True)
+    _finder_stop.clear()
+    navigation.push("finder")
+    if channel > 0:
+        refresh_finder()
+
+
+def refresh_finder() -> None:
+    """Scan the channel again for devices the board can hear."""
+    if state.finder_running.peek() or state.finder_scanning.peek():
+        return
+    if state.finder_channel.peek() <= 0:
+        return
+    _spawn(_finder_scan_task())
+
+
+def toggle_finder_sound() -> None:
+    state.finder_sound.set(not state.finder_sound.peek())
+
+
+def start_finder_track() -> None:
+    """Follow the selected device's RSSI with the beeper."""
+    if state.finder_running.peek():
+        return
+    devices = state.finder_devices.peek()
+    index = state.finder_selected.peek()
+    if not (0 <= index < len(devices)):
+        return
+    device = devices[index]
+    _finder_stop.clear()
+    state.finder_rssi.set(None)
+    state.finder_peak.set(None)
+    state.finder_samples.set([])
+    state.finder_status.set(f"Слежение за {device.mac}")
+    state.finder_running.set(True)
+    _spawn(_finder_track_task(device))
+
+
+def stop_finder_track() -> None:
+    _finder_stop.set()
+
+
+def back_from_finder() -> None:
+    """Leave the finder, making sure the board is released first."""
+    _finder_stop.set()
+    navigation.back()
+
+
+async def _finder_scan_task() -> None:
+    global _board_busy
+    from .. import bruce, finder
+
+    channel = state.finder_channel.peek()
+    state.finder_scanning.set(True)
+    _board_busy = True
+    board = None
+    try:
+        board = await asyncio.to_thread(_open_board_blocking)
+        if board is None:
+            state.finder_status.set("Плата недоступна: " + _board_open_reason())
+            return
+        client = finder.FinderClient(board)
+        devices = await asyncio.to_thread(client.devices, channel, 8)
+        state.finder_devices.set(devices)
+        state.finder_selected.set(0)
+        state.finder_status.set(
+            f"Канал {channel}: {len(devices)} устройств" if devices
+            else f"Канал {channel}: никого не слышно")
+    except bruce.BoardError as exc:
+        state.finder_status.set(str(exc))
+    except Exception as exc:  # noqa: BLE001 - a failed scan must not take the UI down
+        state.finder_status.set(f"Ошибка: {exc}")
+    finally:
+        if board is not None:
+            await asyncio.to_thread(_release_board, board)
+        _board_busy = False
+        state.finder_scanning.set(False)
+
+
+async def _finder_track_task(device) -> None:
+    global _board_busy
+    from .. import bruce, finder
+
+    sounder = finder.Sounder()
+    _board_busy = True
+    board = None
+
+    def on_rssi(rssi: int) -> None:
+        if rssi == -127:
+            return
+        state.finder_rssi.set(rssi)
+        peak = state.finder_peak.peek()
+        state.finder_peak.set(rssi if peak is None else max(peak, rssi))
+        state.finder_samples.set((list(state.finder_samples.peek()) + [rssi])[-60:])
+        sounder.update(rssi if state.finder_sound.peek() else None)
+
+    try:
+        board = await asyncio.to_thread(_open_board_blocking)
+        if board is None:
+            state.finder_status.set("Плата недоступна: " + _board_open_reason())
+            return
+        sounder.start()
+        client = finder.FinderClient(board)
+        await asyncio.to_thread(client.track, device.mac, state.finder_channel.peek(),
+                                on_rssi, _finder_stop,
+                                sound=lambda: state.finder_sound.peek())
+    except bruce.BoardError as exc:
+        state.finder_status.set(str(exc))
+    except Exception as exc:  # noqa: BLE001
+        state.finder_status.set(f"Ошибка: {exc}")
+    finally:
+        sounder.stop()
+        if board is not None:
+            await asyncio.to_thread(_release_board, board)
+        _board_busy = False
+        state.finder_running.set(False)
+        state.finder_status.set("Слежение остановлено")
+
+
 # --- offline mode ----------------------------------------------------------
 
 

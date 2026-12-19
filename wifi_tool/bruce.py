@@ -349,6 +349,23 @@ class Board:
             time.sleep(0.06)
         return b"".join(chunks).decode("utf-8", "replace")
 
+    def write_raw(self, data: bytes) -> None:
+        """Write bytes without waiting for a prompt.
+
+        Long-running commands own the console line until they return, so a
+        normal ``send`` would never be answered. The finder stream uses this.
+        """
+        if self._serial is None:
+            raise BoardError("порт не открыт")
+        self._serial.write(data)
+        self._serial.flush()
+
+    def read_raw(self, size: int = 4096) -> bytes:
+        """Whatever arrived on the port, undecoded."""
+        if self._serial is None:
+            raise BoardError("порт не открыт")
+        return self._serial.read(size)
+
     def wait_ready(self, *, timeout: float = 3.0, initial: str = "") -> bool:
         """Wait for the command's prompt without discarding pending output.
 

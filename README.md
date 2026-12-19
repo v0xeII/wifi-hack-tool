@@ -182,6 +182,52 @@ uv run python -c "from wifi_tool import bruce; print(bruce.available(), bruce.fi
 случайная строка из 16 символов, её нет ни в одном из этапов, и результат будет
 «не найден».
 
+### Режим для ИИ-агента (OpenCode)
+
+Тот же автоматический разбор доступен без TUI — одной командой:
+
+```powershell
+uv run wifi-tool --agent --json
+# то же самое: uv run python -m wifi_tool.agent --json
+```
+
+Команда сканирует сети (как TUI), оставляет по одной цели на SSID (самый
+сильный BSSID), берёт готовый захват из `captures/` по BSSID в имени файла
+или запускает живой захват и лестницу `hashcat` с лимитом `--runtime` секунд
+на сеть. Прогресс идёт в stderr, результат — в stdout.
+
+JSON: `ok`, `error`, `readiness`, `networks[]`, `summary`. У каждой сети:
+`ssid`, `bssid`, `channel`, `signal`, `auth`, `protection`, `status`,
+`password`, `verified`, `method`, `source`, `capture_file`, `error`,
+`remedy`, `note`. Статусы: `found` (пароль найден; `verified: true` —
+подтверждён рукопожатием), `unconfirmed` (кандидат не подтверждён),
+`not_found`, `open`, `unsupported` (WEP, WPA3-only, enterprise), `error`,
+`scanned` (`--scan-only`).
+
+Флаги: `--scan-only`, `--ssid ИМЯ` (можно несколько), `--live` (не брать
+готовые захваты), `--runtime СЕК`, `--capture-seconds СЕК`,
+`--max-networks N`, `--capture-dir ПАПКА`, `--wordlist ФАЙЛ`, `--mask МАСКА`,
+`--deauth`, `--output ФАЙЛ`, `--quiet`.
+
+Для OpenCode в репозитории лежат агент и команда:
+
+- `.opencode/agents/wifi-auditor.md` — агент, которому разрешены только
+  команды аудита (`uv run wifi-tool --agent …`); в ответе он выдаёт таблицу
+  SSID → пароль и причины, если пароль не добыт.
+- `.opencode/commands/wifi-audit.md` — слэш-команда `/wifi-audit`.
+
+```powershell
+opencode run --agent wifi-auditor "протестируй все доступные сети и дай SSID и пароли"
+```
+
+Или в TUI OpenCode: `/wifi-audit` (можно дописать `--ssid Имя --runtime 300`).
+`tools/setup.py` проверяет наличие `opencode` и файлов агента, а флаг
+`--opencode` ставит CLI через `npm install -g @opencode/cli`.
+
+Без мониторного адаптера и Npcap пароль получится только у открытых сетей
+и там, где в `captures/` лежит готовый захват нужного BSSID; для остальных
+сетей в JSON будет `error`/`not_found` с причиной, а не выдуманный пароль.
+
 ### Свой словарь поверх RockYou
 
 RockYou закрывает массовые пароли, но в нём нет ничего, что человек придумал
@@ -253,6 +299,12 @@ Windows обычно отдаёт программе обычные данные
   на стике файлы, показывает число пар EAPOL и PMKID и обновляет копии в
   `captures`.
 
+  Прошивка — форк [Bruce](https://github.com/BruceDevices/firmware)
+  с правкой завершения захвата: [falcxe/firmware](https://github.com/falcxe/firmware)
+  (ветка `main`, собрано для `m5stack-cplus2`). Исходная прошивка возвращала
+  консоль только после Esc на самом стике; в форке команда с ПК завершается
+  сразу после записи файла нужного BSSID.
+
 ### Если адаптер не умеет монитор
 
 Разбери уже готовый файл — права администратора не нужны:
@@ -311,6 +363,8 @@ uv run python -m tests.test_hc22000    # встроенный конвертер
 uv run python -m tests.test_groundtruth # сверка с wpawolf на реальных захватах
 uv run python -m tests.test_auto       # автолестница: кандидаты, бюджет, реальный hashcat
 uv run python -m tests.test_e2e        # полный цикл: захват -> hc22000 -> hashcat -> пароль
+uv run python -m tests.test_finder     # протокол поиска по звуку: MAC/RSSI/тон/тумблер бипера
+uv run python -m tests.test_agent      # headless-аудит для ИИ-агента: статусы и JSON
 uv run python -m tests.test_smoke      # живой TUI: настоящий ввод и настоящий netsh
 ```
 

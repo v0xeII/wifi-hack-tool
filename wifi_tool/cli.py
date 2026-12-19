@@ -11,6 +11,9 @@ Options:
   --auto        Start in the one-key automatic mode. In the TUI this is what
                 Enter does on a selected network.
   --no-elevate  Do not ask for administrator rights.
+  --agent       Headless Wi-Fi audit for an AI agent: scan, try the automatic
+                ladder per network, print JSON/text with SSID and password.
+                Remaining arguments are passed to wifi_tool.agent.
 """
 from __future__ import annotations
 
@@ -136,7 +139,15 @@ def _strip_self_path(argv: list[str]) -> list[str]:
 
 
 def main() -> int:
-    opts = _parse_args(_strip_self_path(sys.argv[1:]))
+    argv = _strip_self_path(sys.argv[1:])
+    # ``wifi-tool --agent ...`` (or ``agent ...``) hands the run to the
+    # headless audit runner in wifi_tool.agent: no TUI, no elevation, JSON on
+    # stdout for an AI agent to parse. Parsed before the TUI parser, which
+    # knows none of those flags.
+    if argv and argv[0] in ("--agent", "agent"):
+        from .agent import main as agent_main
+        return agent_main(argv[1:])
+    opts = _parse_args(argv)
     controller.configure_cracking(opts["crack_options"])
     # Answered on the command line means answered: the choice is stored now, so
     # the welcome screen stays away on later launches too.

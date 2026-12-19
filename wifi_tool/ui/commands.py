@@ -111,7 +111,7 @@ def saved_action() -> tuple[Action, ...]:
 
 def available() -> list[Action]:
     from . import board_captures, controller, forms
-    from .screens import audit, crack, crack_form, result, saved, scan, start
+    from .screens import audit, crack, crack_form, finder, result, saved, scan, start
 
     phase = state.phase.peek()
     providers = {
@@ -128,6 +128,7 @@ def available() -> list[Action]:
         "capture_targets": lambda: crack_form.target_actions(len(state.capture_targets.peek())),
         "crack": lambda: crack.crack_actions(not state.cancelled.peek()),
         "result": lambda: result.result_actions(state.result.peek() is not None),
+        "finder": finder.finder_actions,
     }
     local = providers.get(phase, scan.scan_actions)()
     items = [

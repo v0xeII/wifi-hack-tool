@@ -50,3 +50,6 @@ nul
 _screen.png
 _tui_form_preview.txt
 AGENTS.md
+
+# Клон прошивки для совместной разработки (см. STACK.md).
+firmware/

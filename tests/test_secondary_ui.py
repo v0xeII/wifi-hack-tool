@@ -14,6 +14,7 @@ from opentui.structs import display_width
 from opentui.testing import test_render
 
 from wifi_tool import pipeline, profiles
+from wifi_tool.finder import FinderDevice
 from wifi_tool.models import CrackResult, Network
 from wifi_tool.ui import controller, dialogs, forms, state
 from wifi_tool.ui.actions import Action
@@ -101,6 +102,24 @@ def setup_case(case: str, directory: Path) -> tuple[str, str]:
             ))
         return "Результат", ("Показать пароль" if case == "result-success" else
                              "Файл захвата" if case == "result-failure" else "К списку сетей")
+    if case.startswith("finder"):
+        state.phase.set("finder")
+        state.finder_channel.set(6)
+        if case == "finder-devices":
+            state.finder_devices.set([
+                FinderDevice(f"AA:BB:CC:DD:EE:{i:02X}", rssi=-50 - i * 2, peak=-40, frames=100 + i)
+                for i in range(20)
+            ])
+            state.finder_selected.set(19)
+            state.finder_status.set("Канал 6: 20 устройств")
+            return "Поиск устройства", "Начать поиск"
+        state.finder_devices.set([FinderDevice("AA:BB:CC:DD:EE:01", rssi=-63, peak=-51, frames=42)])
+        state.finder_running.set(True)
+        state.finder_rssi.set(-63)
+        state.finder_peak.set(-51)
+        state.finder_samples.set([-80, -74, -69, -66, -63])
+        state.finder_status.set("Слежение за AA:BB:CC:DD:EE:01")
+        return "Поиск устройства", "Остановить поиск"
     if case == "file-picker":
         state.phase.set("file_picker")
         state.file_directory.set(str(directory))
@@ -123,7 +142,8 @@ def setup_case(case: str, directory: Path) -> tuple[str, str]:
 
 CASES = ("audit", "board-audit", "board-wait", "saved", "saved-empty", "saved-loading", "form", "form-empty",
          "form-install", "running", "running-capture", "result-success",
-         "result-failure", "result-empty", "file-picker", "targets", "help")
+         "result-failure", "result-empty", "file-picker", "targets", "help",
+         "finder-devices", "finder-running")
 
 
 class SecondaryLayoutTests(unittest.IsolatedAsyncioTestCase):
