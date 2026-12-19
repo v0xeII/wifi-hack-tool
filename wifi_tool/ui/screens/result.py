@@ -1,9 +1,12 @@
 """Completed result with a readable verdict and a scrollable full log."""
 from __future__ import annotations
 
+from pathlib import Path
+
 from opentui import Box, Column, Text, component
 from opentui.hooks import use_keyboard, use_terminal_dimensions
 
+from ... import capture_store
 from .. import actions as nav
 from .. import controls, dialogs, navigation, state
 from ..actions import Action, group_actions, key_of
@@ -30,6 +33,50 @@ def _open_parameters() -> None:
     open_crack_form(result.network if result else None,
                     capture=state.form_values.peek().get("capture", ""),
                     from_cli=True)
+
+
+def _capture_file(result) -> Path | None:
+    """The capture this result was produced from, while it still exists."""
+    if result is None or result.request is None or not result.request.capture_path:
+        return None
+    path = Path(result.request.capture_path)
+    return path if capture_store.related_files(path) else None
+
+
+def _show_message(title: str, lines: list[str]) -> None:
+    dialogs.open_select(
+        title,
+        [*(Action(line, lambda: None, enabled=False) for line in lines),
+         Action("Закрыть", lambda: None)],
+        searchable=False,
+    )
+
+
+def _confirm_delete_capture() -> None:
+    result = state.result.peek()
+    path = _capture_file(result)
+    if path is None:
+        _show_message("Удалить захват", ["Файл захвата уже удалён или перемещён."])
+        return
+    files = capture_store.related_files(path)
+    lines = [f"{item.name} · {item.stat().st_size} байт" for item in files]
+    lines.append("Файлы будут удалены с диска без корзины.")
+    dialogs.open_select("Удалить захват?", [
+        *(Action(line, lambda: None, enabled=False) for line in lines),
+        Action("Отмена", lambda: None),
+        Action("Удалить", lambda: _delete_capture(path), danger=True),
+    ], searchable=False)
+
+
+def _delete_capture(path: Path) -> None:
+    try:
+        deleted = capture_store.delete_capture(path)
+    except capture_store.CaptureDeleteError as exc:
+        _show_message("Не удалось удалить захват", [str(exc)])
+        return
+    names = [item.name for item in deleted]
+    state.push_log("Удалён захват: " + ", ".join(names))
+    _show_message("Захват удалён", names)
 
 
 #: Revealing a recovered password on screen. On by default: the toggle is what
@@ -132,6 +179,10 @@ def result_actions(has_result: bool = True) -> list[Action]:
         actions.append(Action("Файл захвата", pick_capture_file,
                               description="Другой источник данных", category="Источники"))
     actions.append(Action("Параметры", _open_parameters, enabled=has_result, category="Настройки"))
+    if has_result and _capture_file(result) is not None:
+        actions.append(Action("Удалить захват", _confirm_delete_capture, danger=True,
+                              description="Удалить выбранный файл захвата и его хэши",
+                              category="Настройки"))
     if result is not None and (result.error or result.remedy or result.summary):
         actions.append(Action("Подробности", _show_details, category="Сведения"))
     actions += [

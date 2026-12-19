@@ -1843,6 +1843,107 @@ async def _finder_track_task(device) -> None:
         state.finder_status.set("Слежение остановлено")
 
 
+# --- nRF24 channel spectrum ------------------------------------------------
+
+
+def open_spectrum() -> None:
+    """Open the 2.4 GHz spectrum screen and start a scan."""
+    state.spectrum_levels.set([])
+    state.spectrum_busiest.set(0)
+    state.spectrum_scanning.set(False)
+    state.spectrum_deauthing.set(False)
+    state.spectrum_status.set("")
+    state.spectrum_last_deauth.set("")
+    navigation.push("spectrum")
+    refresh_spectrum()
+
+
+def refresh_spectrum() -> None:
+    """Sweep the nRF24 over the 2.4 GHz band again."""
+    if state.spectrum_scanning.peek() or state.spectrum_deauthing.peek():
+        return
+    _spawn(_spectrum_scan_task())
+
+
+def deauth_busiest_channel() -> None:
+    """Deauth flood on the busiest channel the last scan found."""
+    if state.spectrum_scanning.peek() or state.spectrum_deauthing.peek():
+        return
+    channel = state.spectrum_busiest.peek()
+    if channel <= 0:
+        return
+    state.spectrum_deauthing.set(True)
+    state.spectrum_status.set(f"Deauth канала {channel} (10 с)...")
+    _spawn(_spectrum_deauth_task(channel))
+
+
+def back_from_spectrum() -> None:
+    navigation.back()
+
+
+async def _spectrum_scan_task() -> None:
+    global _board_busy
+    from .. import bruce, spectrum
+
+    state.spectrum_scanning.set(True)
+    _board_busy = True
+    board = None
+    try:
+        state.spectrum_status.set("Сканирование nRF24...")
+        board = await asyncio.to_thread(_open_board_blocking)
+        if board is None:
+            state.spectrum_status.set("Плата не найдена: " + _board_open_reason())
+            return
+        client = spectrum.SpectrumClient(board)
+        result = await asyncio.to_thread(client.scan, 12)
+        state.spectrum_levels.set(list(result.levels))
+        state.spectrum_busiest.set(result.busiest)
+        state.spectrum_status.set(
+            f"Самый загруженный канал: {result.busiest}" if result.busiest
+            else "Активности в 2.4 ГГц не слышно")
+    except bruce.BoardError as exc:
+        state.spectrum_status.set(str(exc))
+    except spectrum.SpectrumError as exc:
+        state.spectrum_status.set(str(exc))
+    except Exception as exc:  # noqa: BLE001 - a failed scan must not take the UI down
+        state.spectrum_status.set(f"Ошибка: {exc}")
+    finally:
+        if board is not None:
+            await asyncio.to_thread(_release_board, board)
+        _board_busy = False
+        state.spectrum_scanning.set(False)
+
+
+async def _spectrum_deauth_task(channel: int) -> None:
+    global _board_busy
+    from .. import bruce, spectrum
+
+    _board_busy = True
+    board = None
+    try:
+        board = await asyncio.to_thread(_open_board_blocking)
+        if board is None:
+            state.spectrum_status.set("Плата не найдена: " + _board_open_reason())
+            return
+        client = spectrum.SpectrumClient(board)
+        result = await asyncio.to_thread(client.deauth, channel, 10)
+        text = f"Deauth ch{result.channel}: кадров {result.frames} за {result.seconds} с"
+        state.spectrum_last_deauth.set(text)
+        state.spectrum_status.set(text)
+        state.push_log(text)
+    except bruce.BoardError as exc:
+        state.spectrum_status.set(str(exc))
+    except spectrum.SpectrumError as exc:
+        state.spectrum_status.set(str(exc))
+    except Exception as exc:  # noqa: BLE001
+        state.spectrum_status.set(f"Ошибка: {exc}")
+    finally:
+        if board is not None:
+            await asyncio.to_thread(_release_board, board)
+        _board_busy = False
+        state.spectrum_deauthing.set(False)
+
+
 # --- offline mode ----------------------------------------------------------
 
 

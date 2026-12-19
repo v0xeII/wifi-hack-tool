@@ -126,13 +126,14 @@ def _select_and_scroll(index: int, visible_rows: int) -> None:
 
 def scan_actions() -> list[Action]:
     from ..commands import saved_action
-    from ..controller import open_finder
+    from ..controller import open_finder, open_spectrum
 
     return group_actions([
         Action("Отчёт", open_audit, primary=True, enabled=state.selected_network() is not None, category="Основное"),
         Action("Поиск по звуку", open_finder,
                enabled=state.selected_network() is not None and state.selected_network().channel > 0,
                category="Основное"),
+        Action("Спектр каналов (nRF24)", open_spectrum, category="Основное"),
         Action("Обновить", request_rescan, enabled=not state.scanning.peek(), category="Основное"),
         Action("Поиск сетей", focus_search, category="Список и поиск"),
         Action("Сбросить поиск", lambda: set_query(""), enabled=bool(state.scan_query.peek()), category="Список и поиск"),

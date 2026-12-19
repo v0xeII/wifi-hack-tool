@@ -226,6 +226,14 @@ finder_scanning: Signal = Signal(False, name="finder_scanning")
 finder_status: Signal = Signal("", name="finder_status")
 finder_sound: Signal = Signal(True, name="finder_sound")
 
+# nRF24 2.4 GHz spectrum: energy per Wi-Fi channel 1..13 and busiest-channel deauth.
+spectrum_levels: Signal = Signal([], name="spectrum_levels")
+spectrum_busiest: Signal = Signal(0, name="spectrum_busiest")
+spectrum_scanning: Signal = Signal(False, name="spectrum_scanning")
+spectrum_deauthing: Signal = Signal(False, name="spectrum_deauthing")
+spectrum_status: Signal = Signal("", name="spectrum_status")
+spectrum_last_deauth: Signal = Signal("", name="spectrum_last_deauth")
+
 
 def reset() -> None:
     """Reset all state back to a fresh scan screen.
@@ -307,6 +315,12 @@ def reset() -> None:
     finder_scanning.set(False)
     finder_status.set("")
     finder_sound.set(True)
+    spectrum_levels.set([])
+    spectrum_busiest.set(0)
+    spectrum_scanning.set(False)
+    spectrum_deauthing.set(False)
+    spectrum_status.set("")
+    spectrum_last_deauth.set("")
 
 
 def network_identity(network) -> str:

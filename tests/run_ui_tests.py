@@ -9,7 +9,8 @@ import unittest
 
 os.environ["WIFI_TOOL_NO_BOARD"] = "1"
 
-MODULES = ("tests.test_board_captures", "tests.test_secondary_ui",
+MODULES = ("tests.test_board_captures", "tests.test_capture_delete",
+           "tests.test_secondary_ui",
            "tests.test_ui_focus", "tests.test_tui_setup", "tests.test_ui_context",
            "tests.test_ui_runtime", "tests.test_ui_redesign", "tests.test_ui_motion",
            "tests.test_cracking", "tests.test_regressions", "tests.test_npcap")
