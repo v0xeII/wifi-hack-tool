@@ -26,6 +26,21 @@ Npcap (см. раздел ниже), а словари и hashcat exe не ищ�
 и зависимости, и не требует ничего глобального. Требуется Python 3.12+,
 столько просит `opentui`.
 
+Всё одной командой (ставит пакеты, hashcat/wpawolf/словари/Npcap, OpenCode,
+включает доступ к списку Wi-Fi и геолокацию, разрешает Wi-Fi адаптер и
+проверяет результат; сам запросит UAC):
+
+```powershell
+git clone https://github.com/falcxe/wifi-hack-tool.git
+cd wifi-hack-tool
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+Без администратора: `... -File .\setup.ps1 -NoElevate`; только проверка:
+`... -File .\setup.ps1 -Check`.
+
+Обычный путь по шагам:
+
 ```powershell
 git clone https://github.com/falcxe/wifi-hack-tool.git
 cd wifi-hack-tool
