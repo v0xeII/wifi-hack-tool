@@ -663,7 +663,7 @@ wheels = [
 
 [[package]]
 name = "wifi-tool"
-version = "0.2.10"
+version = "0.2.11"
 source = { editable = "." }
 dependencies = [
     { name = "opentui" },
