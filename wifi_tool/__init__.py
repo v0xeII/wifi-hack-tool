@@ -1,4 +1,4 @@
-﻿"""WifiHackTool — a TUI WiFi cracking tool built on opentui."""
+"""WifiHackTool — a TUI WiFi cracking tool built on opentui."""
 __version__ = "0.2.11"
 
 

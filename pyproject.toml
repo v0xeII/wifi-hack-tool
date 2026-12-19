@@ -1,4 +1,4 @@
-﻿[project]
+[project]
 name = "wifi-tool"
 version = "0.2.11"
 description = "TUI для аудита и подбора пароля собственной Wi-Fi сети под Windows"
