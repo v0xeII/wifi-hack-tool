@@ -100,6 +100,27 @@ def _terminal_command() -> tuple[str, list[str]] | None:
     return None
 
 
+def _relaunch_command() -> list[str]:
+    """The interpreter and arguments that re-run this app.
+
+    ``sys.argv[0]`` is not always a Python file, and passing it to
+    ``python.exe`` is what makes an elevated relaunch flash and close:
+
+    * a frozen build -- ``sys.executable`` *is* the app, there is no script;
+    * ``python main.py`` -- a real ``.py`` file;
+    * ``wifi-tool`` (or ``python -m wifi_tool``) -- argv[0] is the console
+      script, an ``.exe`` launcher on Windows, which Python cannot execute as
+      source. The package is addressed by module name instead.
+    """
+    args = [str(a) for a in sys.argv[1:]]
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *args]
+    script = str(Path(sys.argv[0]).resolve()) if sys.argv and sys.argv[0] else ""
+    if script.lower().endswith(".py"):
+        return [sys.executable, script, *args]
+    return [sys.executable, "-m", "wifi_tool", *args]
+
+
 def relaunch_elevated() -> bool:
     """Re-launch the app elevated, keeping the current terminal if we can.
 
@@ -108,13 +129,10 @@ def relaunch_elevated() -> bool:
     if os.name != "nt":
         return False
 
-    script = str(Path(sys.argv[0]).resolve())
-    args = [str(a) for a in sys.argv[1:]]
-
     host = _terminal_command()
     if host is not None:
         exe, prefix = host
-        argv = [*prefix, sys.executable, script, *args]
+        argv = [*prefix, *_relaunch_command()]
         try:
             ret = ctypes.windll.shell32.ShellExecuteW(
                 None, "runas", exe, subprocess.list2cmdline(argv), None, 1
@@ -125,7 +143,7 @@ def relaunch_elevated() -> bool:
             return True
         # Fall through to the plain interpreter if the host refused the elevation.
 
-    command = subprocess.list2cmdline([script, *args])
+    command = subprocess.list2cmdline(_relaunch_command()[1:])
     try:
         ret = ctypes.windll.shell32.ShellExecuteW(
             None, "runas", sys.executable, command, None, 1

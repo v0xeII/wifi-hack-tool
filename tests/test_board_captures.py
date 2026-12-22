@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 os.environ["WIFI_TOOL_NO_BOARD"] = "1"
 
 from opentui.testing import test_render
-from .test_tui_setup import choose_command, native_input
+from .ui_helpers import native_input
 from wifi_tool import bruce
 from wifi_tool.ui import board_captures, commands, controller, dialogs, state
 from wifi_tool.ui.app import App
@@ -88,6 +88,20 @@ class BinaryTransferTests(unittest.TestCase):
         board._serial = serial
         self.assertEqual(board.read_file("/fixture.pcap", size=len(payload)), payload)
         self.assertEqual(serial.written, [b"storage stream /fixture.pcap\r\n"])
+
+    def test_consecutive_read_file_drains_end_prompt_without_desync(self):
+        p1 = b"\xd4\xc3\xb2\xa1" + b"1" * 12
+        p2 = b"\xd4\xc3\xb2\xa1" + b"2" * 16
+        serial = SerialBytes([
+            f"STREAM {len(p1)}\r\n".encode() + p1,
+            f"END {len(p1)}\r\n# ".encode(),
+            f"STREAM {len(p2)}\r\n".encode() + p2,
+            f"END {len(p2)}\r\n# ".encode(),
+        ])
+        board = bruce.Board(bruce.BoardInfo("fixture"))
+        board._serial = serial
+        self.assertEqual(board.read_file("/first.pcap", size=len(p1)), p1)
+        self.assertEqual(board.read_file("/second.pcap", size=len(p2)), p2)
 
     def test_truncated_transfer_is_reported_instead_of_saved(self):
         board = bruce.Board(bruce.BoardInfo("fixture"))
@@ -178,7 +192,8 @@ class BoardBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(native.stop)
         pending = []
         with patch.object(controller, "_spawn", side_effect=lambda coro: pending.append(asyncio.create_task(coro))):
-            choose_command(view, "Захваты с платы", native=native)
+            board_captures.browse()
+            view.render_frame()
             self.assertIn("Читаю сохранённые захваты", view.capture_char_frame())
             await pending[0]
             view.render_frame()
@@ -230,6 +245,26 @@ class BoardBrowserTests(unittest.IsolatedAsyncioTestCase):
     def test_stored_capture_browser_is_not_offered_during_a_run(self):
         state.phase.set("crack")
         self.assertNotIn("Захваты с платы", [action.label for action in commands.available()])
+
+    async def test_browse_waits_for_background_live_clients_and_releases(self):
+        controller._board_busy = True
+        state.live_clients_scanning.set("1/5")
+        pending = []
+
+        async def release_soon():
+            await asyncio.sleep(0.05)
+            controller._board_busy = False
+            state.live_clients_scanning.set(False)
+
+        with patch.object(controller, "cancel_live_clients") as cancel_mock, \
+                patch.object(controller, "_spawn", side_effect=lambda coro: pending.append(asyncio.create_task(coro))):
+            board_captures.browse()
+            cancel_mock.assert_called_once()
+            releaser = asyncio.create_task(release_soon())
+            await asyncio.gather(pending[0], releaser)
+        self.assertIn("Захваты с платы (1)", dialogs.stack.peek()[-1].title)
+        self.released.assert_called_once_with(self.board)
+        self.assertFalse(controller._board_busy)
 
 
 class CaptureRequestTests(unittest.TestCase):

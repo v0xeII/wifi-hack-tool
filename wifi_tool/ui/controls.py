@@ -50,7 +50,8 @@ def step(screen: str, choices: list[str], delta: int, *, default: str = "") -> N
 
 
 def handle_action_key(event, screen: str, actions: list[Action], *,
-                      regions: tuple[str, ...] = (), default: str = "") -> bool:
+                      regions: tuple[str, ...] = (), default: str = "",
+                      horizontal: bool = False) -> bool:
     """Tab traverses regions/actions; arrows navigate actions; Enter activates."""
     choices = [*regions, *action_ids(actions)]
     ordered = [*regions, *(action_id(action) for action in actions)]
@@ -65,11 +66,16 @@ def handle_action_key(event, screen: str, actions: list[Action], *,
                 break
         return True
     if current not in regions:
-        if key in ("up", "down"):
+        if horizontal and regions and key == "up":
+            set_focus(screen, regions[-1])
+            return True
+        move_keys = ("up", "down", "left", "right") if horizontal else ("up", "down")
+        if key in move_keys:
             identifiers = [action_id(action) for action in actions]
             index = identifiers.index(current) if current in identifiers else 0
+            direction = -1 if key in ("up", "left") else 1
             for distance in range(1, len(identifiers) + 1):
-                candidate = identifiers[(index + distance * (-1 if key == "up" else 1)) % len(identifiers)]
+                candidate = identifiers[(index + distance * direction) % len(identifiers)]
                 if candidate in choices:
                     set_focus(screen, candidate)
                     break

@@ -17,6 +17,8 @@ networks: Signal = Signal([], name="networks")
 #: each access point. Empty until a scan has filled it, and never a census: it
 #: is what was heard at the moment of the last capture, nothing more.
 station_counts: Signal = Signal({}, name="station_counts")
+live_clients: Signal = Signal({}, name="live_clients")
+live_clients_scanning: Signal = Signal(False, name="live_clients_scanning")
 selected: Signal = Signal(0, name="selected")
 network_scroll_offset: Signal = Signal(0, name="network_scroll_offset")
 scan_query: Signal = Signal("", name="scan_query")
@@ -83,6 +85,8 @@ audit_has_key: Signal = Signal(None, name="audit_has_key")
 #: monitor mode this board is the only capture route there is, so its presence
 #: decides what the audit screen is honestly able to offer.
 board: Signal = Signal(False, name="board")
+#: Detected firmware capabilities (:class:`wifi_tool.bruce.BoardCapabilities`) or None.
+board_caps: Signal = Signal(None, name="board_caps")
 
 #: A capture taken off the board and waiting to be cracked: ``(path, label)``.
 board_capture: Signal = Signal(None, name="board_capture")
@@ -167,13 +171,26 @@ revealed_secret: Signal = Signal(None, name="revealed_secret")
 
 # Setup / readiness -- describes the machine, not the current run.
 readiness: Signal = Signal(None, name="readiness")
+npcap_info: Signal = Signal(None, name="npcap_info")
+
+# Settings screen tabs and wizard state
+settings_tab: Signal = Signal("params", name="settings_tab")  # params | deps | stick | help
+settings_focus: Signal = Signal("tabs", name="settings_focus")  # tabs | body
+stick_ports: Signal = Signal([], name="stick_ports")
+stick_selected: Signal = Signal(0, name="stick_selected")
+deps_selected: Signal = Signal(0, name="deps_selected")
+deps_rows: Signal = Signal([], name="deps_rows")
+firmware_path: Signal = Signal(None, name="firmware_path")
+nrf24_present: Signal = Signal(False, name="nrf24_present")
+
+# Network screen inline details toggle (no popup dialog)
+network_details_open: Signal = Signal(False, name="network_details_open")
 
 # First-run screen. ``scenario_index`` is the cursor over the three things a
 # user can want; it is session state only, and the *choice* itself is persisted
 # by :mod:`wifi_tool.first_run`. ``start_details`` is the collapsible technical
 # section: collapsed by default, because the plain wording has to stand alone.
 scenario_index: Signal = Signal(0, name="scenario_index")
-start_details: Signal = Signal(False, name="start_details")
 
 # Installer
 install_state: Signal = Signal("idle", name="install_state")  # idle | working
@@ -209,6 +226,9 @@ file_entries: Signal = Signal([], name="file_entries")
 file_selected: Signal = Signal(0, name="file_selected")
 file_field: Signal = Signal("", name="file_field")
 file_error: Signal = Signal("", name="file_error")
+#: The screen the file picker was opened from, so the header keeps showing
+#: the same one of the three tabs while the picker is up.
+picker_origin: Signal = Signal("", name="picker_origin")
 list_pages: Signal = Signal({}, name="list_pages")
 capture_targets: Signal = Signal([], name="capture_targets")
 capture_selected: Signal = Signal(0, name="capture_selected")
@@ -223,6 +243,7 @@ finder_peak: Signal = Signal(None, name="finder_peak")
 finder_samples: Signal = Signal([], name="finder_samples")
 finder_running: Signal = Signal(False, name="finder_running")
 finder_scanning: Signal = Signal(False, name="finder_scanning")
+finder_scan_started: Signal = Signal(0.0, name="finder_scan_started")
 finder_status: Signal = Signal("", name="finder_status")
 finder_sound: Signal = Signal(True, name="finder_sound")
 
@@ -263,7 +284,6 @@ def reset() -> None:
     saved_error.set("")
     revealed_secret.set(None)
     scenario_index.set(0)
-    start_details.set(False)
     audit_network.set(None)
     cracking_network.set(None)
     log.set([])
@@ -286,11 +306,14 @@ def reset() -> None:
     capture_clients.set(None)
     capture_eapol.set(0)
     station_counts.set({})
+    live_clients.set({})
+    live_clients_scanning.set(False)
     cancelled.set(False)
     run_stages.set([])
     tick.set(0)
     elapsed.set(0.0)
     board.set(False)
+    board_caps.set(None)
     board_capture.set(None)
     audit_has_key.set(None)
     result.set(None)
@@ -304,6 +327,16 @@ def reset() -> None:
     form_drafts.set({})
     form_advanced.set(False)
     form_error.set("")
+    picker_origin.set("")
+    settings_tab.set("params")
+    settings_focus.set("tabs")
+    stick_ports.set([])
+    stick_selected.set(0)
+    deps_selected.set(0)
+    deps_rows.set([])
+    firmware_path.set(None)
+    nrf24_present.set(False)
+    network_details_open.set(False)
     list_pages.set({})
     finder_devices.set([])
     finder_selected.set(0)
@@ -313,6 +346,7 @@ def reset() -> None:
     finder_samples.set([])
     finder_running.set(False)
     finder_scanning.set(False)
+    finder_scan_started.set(0.0)
     finder_status.set("")
     finder_sound.set(True)
     spectrum_levels.set([])
@@ -347,7 +381,7 @@ def replace_networks(items: list[Network]) -> None:
     identity = network_identity(previous) if previous else scan_anchor.peek()
     old_index = selected.peek()
     networks.set(items)
-    from .screens.scan import filtered_networks
+    from .pages.home.page import filtered_networks
     visible = filtered_networks()
     match = next((i for i, net in visible if network_identity(net) == identity), None)
     selected.set(match if match is not None else
@@ -387,7 +421,10 @@ def select_network(index: int) -> None:
     stage.set("")
     from . import navigation
 
-    navigation.push("crack")
+    # Stay inside the network screen: the run, its log and its result are
+    # views of it. The screen being replaced (audit) is already the current
+    # route, so nothing is pushed on top of the user's history either.
+    navigation.replace("crack")
 
 
 def selected_network():

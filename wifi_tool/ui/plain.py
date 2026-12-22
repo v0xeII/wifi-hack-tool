@@ -40,7 +40,7 @@ JARGON = (
     "ассоциация", "аутентификация", "шифрование", "вектор", "pbkdf2",
 )
 
-INSTALL_HINT = "Нажмите F1 и выберите «Установить компоненты»"
+INSTALL_HINT = "Откройте Настройки → Зависимости → «Установить недостающее»"
 
 
 @dataclass(frozen=True)
@@ -138,10 +138,12 @@ def facts(ready, scenario: str = "network", *, board=None) -> list[Fact]:
     else:
         capture = capture_fact(ready)
         rows = [capture, _program_fact(ready), _list_fact(ready)]
-        # The board is a second way to capture, so it is worth a row only when
-        # the first way does not work.
-        if not capture.ok:
-            rows.append(_board_fact(board))
+        # The board is a second way to capture, so its row is optional -- but it
+        # is always shown: the stick is the route that works on a laptop whose
+        # own adapter cannot record the air, and "not connected" is the one line
+        # that tells the user it is an option at all. Optional rows never block
+        # (see :func:`blocking`), so a ready machine stays ready with it absent.
+        rows.append(_board_fact(board))
     return rows
 
 

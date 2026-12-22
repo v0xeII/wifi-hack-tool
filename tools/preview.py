@@ -47,6 +47,15 @@ def scan():
     state.selected.set(0)
 
 
+def scan_nrf():
+    state.phase.set("scan")
+    state.networks.set(NETS)
+    state.selected.set(0)
+    state.nrf24_present.set(True)
+    state.spectrum_levels.set([10, 20, 40, 80, 30, 50, 15, 25, 35, 45, 55, 65, 20])
+    state.spectrum_busiest.set(4)
+
+
 def audit():
     state.phase.set("audit")
     state.audit_network.set(NETS[0])
@@ -54,6 +63,20 @@ def audit():
 
 def form():
     forms.open_form(NETS[0])
+    state.settings_tab.set("params")
+
+
+def deps():
+    forms.open_form(NETS[0])
+    state.npcap_info.set({"installed": True, "dot11": False, "version": "1.83"})
+    state.settings_tab.set("deps")
+
+
+def stick():
+    from wifi_tool import bruce
+    forms.open_form(NETS[0])
+    state.stick_ports.set([bruce.BoardInfo("COM5", "CH9102", 0x1A86, 0x55D4, True, "CH9102 (M5StickC Plus 2)")])
+    state.settings_tab.set("stick")
 
 
 def crack():
@@ -194,7 +217,7 @@ if __name__ == "__main__":
         os.environ["WIFI_TOOL_NO_BOARD"] = "1"
         export_frames(args.export)
         raise SystemExit(0)
-    for name, fn in (("scan", scan), ("audit", audit), ("form", form),
+    for name, fn in (("scan", scan), ("scan_nrf", scan_nrf), ("audit", audit), ("form", form), ("deps", deps), ("stick", stick),
                      ("capture", capturing), ("crack", crack), ("result", result)):
         print(f"\n{'=' * 78}\n### {name}\n{'=' * 78}")
         print(frame(fn))

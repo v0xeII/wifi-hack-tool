@@ -12,7 +12,7 @@ from wifi_tool import capture_store
 from wifi_tool.models import CrackResult, Network, RunRequest
 from wifi_tool.options import CrackOptions
 from wifi_tool.ui import dialogs, state
-from wifi_tool.ui.screens import result as result_screen
+from wifi_tool.ui.pages.network import result as result_screen
 
 
 class CaptureStoreTests(unittest.TestCase):

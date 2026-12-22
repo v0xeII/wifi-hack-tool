@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import hc22000
+from .models import Network
 
 try:
     import serial
@@ -209,37 +210,262 @@ def _is_disabled() -> bool:
     return False
 
 
+def _info(port) -> BoardInfo:
+    known = port.vid is not None and (port.vid, port.pid) in KNOWN_USB_IDS
+    return BoardInfo(
+        port=port.device,
+        description=port.description or "",
+        vid=port.vid,
+        pid=port.pid,
+        known=known,
+        label=KNOWN_USB_IDS.get((port.vid, port.pid), ""),
+    )
+
+
+def _preferred_port() -> str:
+    """The port the user picked by hand, or "" for automatic detection.
+
+    Read through :mod:`wifi_tool.settings`, which never raises and treats a
+    missing file as "nothing chosen": on a machine where the stick has never
+    been plugged in, this is an empty string and the USB-id detection below is
+    the only thing that runs.
+    """
+    from . import settings
+
+    return settings.board_port()
+
+
+def all_ports() -> list[BoardInfo]:
+    """Every serial port on this machine, board or not, most likely first.
+
+    This is the list a human needs when the stick enumerates with a USB id that
+    is not in :data:`KNOWN_USB_IDS` -- a clone bridge, a new revision, a cable
+    that only carries data on a good day. Automatic detection deliberately
+    ignores those ports, so the manual picker has to be able to see them.
+    """
+    if not available() or _is_disabled():
+        return []
+    preferred = _preferred_port().casefold()
+    found = [_info(port) for port in list_ports.comports()]
+    found.sort(key=lambda b: (b.port.casefold() != preferred, not b.known, b.port))
+    return found
+
+
 def find_boards() -> list[BoardInfo]:
     """Every serial port that could be a Bruce board, most likely first.
 
     Sorted by confidence rather than by port name, because a machine usually has
     a motherboard COM1 that is definitely not a board, and the board that is
     definitely one.
+
+    A port the user picked by hand is always included and always first: the
+    whole point of the manual choice is that automatic detection was wrong about
+    this stick, and a picker that then filters the choice out would be asking
+    the same question again.
     """
     if not available() or _is_disabled():
         return []
+    preferred = _preferred_port()
     found: list[BoardInfo] = []
     for port in list_ports.comports():
         desc = (port.description or "").lower()
         known = port.vid is not None and (port.vid, port.pid) in KNOWN_USB_IDS
         hinted = any(h in desc for h in _NAME_HINTS)
-        if not (known or hinted):
+        chosen = port.device.casefold() == preferred.casefold()
+        if not (known or hinted or chosen):
             continue
-        found.append(BoardInfo(
-            port=port.device,
-            description=port.description or "",
-            vid=port.vid,
-            pid=port.pid,
-            known=known,
-            label=KNOWN_USB_IDS.get((port.vid, port.pid), ""),
-        ))
-    found.sort(key=lambda b: (not b.known, b.port))
+        found.append(_info(port))
+    found.sort(key=lambda b: (b.port.casefold() != preferred.casefold(), not b.known, b.port))
     return found
 
 
 def _looks_like_bruce(text: str) -> bool:
     lowered = text.lower()
     return "command:" in lowered or "bruce" in lowered
+
+
+#: Modern WiFi Toolkit modem API capabilities returned by ``wtinfo``.
+LEGACY_TOOLKIT_CAPS = ("capture", "find", "spectrum", "deauth")
+_WT_KV_RE = re.compile(r"(?P<key>[a-z_]+)=(?P<value>[^\s]+)")
+_WT_DEAUTH_AP_RE = re.compile(
+    r"WT_DEAUTH_AP\s+mac=(?P<mac>[0-9A-Fa-f:]+)\s+channel=(?P<ch>\d+)\s+frames=(?P<frames>\d+)\s+secs=(?P<secs>\d+)"
+)
+
+
+@dataclass(frozen=True)
+class BoardCapabilities:
+    """What firmware is running on the connected ESP32 stick."""
+
+    status: str = "unknown"  # ready | outdated_toolkit | stock_bruce | unknown
+    device: str = ""
+    bruce_version: str = ""
+    build: str = ""
+    api_version: int = 0
+    caps: tuple[str, ...] = ()
+    heap: int = 0
+    psram: int = 0
+    flash: int = 0
+
+    @property
+    def is_stock_bruce(self) -> bool:
+        return self.status == "stock_bruce"
+
+    @property
+    def needs_flash(self) -> bool:
+        return self.status in ("stock_bruce", "outdated_toolkit")
+
+    def supports(self, capability: str) -> bool:
+        return capability in self.caps
+
+
+def parse_capabilities(info_text: str, wtinfo_text: str) -> BoardCapabilities:
+    """Classify the connected board from ``info`` and ``wtinfo`` replies."""
+    device = ""
+    bruce_version = ""
+    for raw in (info_text or "").splitlines():
+        line = raw.strip()
+        if line.lower().startswith("device:"):
+            device = line.split(":", 1)[1].strip()
+        elif line.lower().startswith("bruce") and not bruce_version:
+            bruce_version = line
+
+    wt_line = ""
+    for raw in (wtinfo_text or "").splitlines():
+        line = raw.strip()
+        if line.startswith("WT_INFO"):
+            wt_line = line
+            break
+
+    if wt_line:
+        body = wt_line[len("WT_INFO"):].strip()
+        build = ""
+        if "build=" in body:
+            body, _, build = body.partition("build=")
+            build = build.strip()
+        board = ""
+        if "board=" in body:
+            before, _, after = body.partition("board=")
+            # board name can contain spaces (e.g. "M5StickC Plus2") up to heap=
+            head, sep, tail = after.partition(" heap=")
+            board = head.strip()
+            body = before + (" heap=" + tail if sep else "")
+        kv = {m.group("key"): m.group("value") for m in _WT_KV_RE.finditer(body)}
+        try:
+            api_ver = int(kv.get("api", "0"))
+        except ValueError:
+            api_ver = 0
+        try:
+            heap = int(kv.get("heap", "0"))
+        except ValueError:
+            heap = 0
+        try:
+            psram = int(kv.get("psram", "0"))
+        except ValueError:
+            psram = 0
+        try:
+            flash = int(kv.get("flash", "0"))
+        except ValueError:
+            flash = 0
+        caps_raw = kv.get("caps", "")
+        caps = tuple(c.strip() for c in caps_raw.split(",") if c.strip()) if caps_raw else LEGACY_TOOLKIT_CAPS
+        status = "ready" if (api_ver >= 2 or "scan" in caps) else "outdated_toolkit"
+        return BoardCapabilities(
+            status=status,
+            device=board or device,
+            bruce_version=bruce_version,
+            build=build,
+            api_version=api_ver or 1,
+            caps=caps,
+            heap=heap,
+            psram=psram,
+            flash=flash,
+        )
+
+    lowered_wt = (wtinfo_text or "").lower()
+    lowered_info = (info_text or "").lower()
+    if "bruce" in lowered_info or "command not found" in lowered_wt:
+        return BoardCapabilities(
+            status="stock_bruce",
+            device=device,
+            bruce_version=bruce_version,
+        )
+    return BoardCapabilities(status="unknown", device=device, bruce_version=bruce_version)
+
+
+def _rssi_to_signal(rssi: int) -> int:
+    return max(0, min(100, 2 * (int(rssi) + 100)))
+
+
+def _protection_for(auth: str) -> str:
+    low = (auth or "").lower()
+    if "open" in low:
+        return ""
+    if "wep" in low:
+        return "WEP"
+    if "wpa3" in low or "wpa2" in low:
+        return "CCMP"
+    if "wpa" in low:
+        return "TKIP"
+    return ""
+
+
+def parse_scan_output(text: str) -> list[Network]:
+    """Parse ``WT_AP`` lines from ``wtscan`` into deduplicated Network objects."""
+    by_bssid: dict[str, Network] = {}
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line.startswith("WT_AP "):
+            continue
+        kv = {m.group("key"): m.group("value") for m in _WT_KV_RE.finditer(line[len("WT_AP "):])}
+        bssid = kv.get("bssid", "").lower()
+        if not bssid:
+            continue
+        try:
+            channel = int(kv.get("ch", "0"))
+        except ValueError:
+            channel = 0
+        try:
+            rssi = int(kv.get("rssi", "-100"))
+        except ValueError:
+            rssi = -100
+        auth = kv.get("enc", "")
+        ssid_hex = kv.get("ssid_hex", "")
+        try:
+            ssid = bytes.fromhex(ssid_hex).decode("utf-8", "replace") if ssid_hex else ""
+        except ValueError:
+            ssid = ""
+        candidate = Network(
+            ssid=ssid,
+            bssid=bssid,
+            channel=channel,
+            signal=_rssi_to_signal(rssi),
+            auth=auth,
+            protection=_protection_for(auth),
+            radio="2.4 ГГц (стик)",
+        )
+        existing = by_bssid.get(bssid)
+        if existing is None or candidate.signal > existing.signal:
+            by_bssid[bssid] = candidate
+    return sorted(by_bssid.values(), key=lambda net: (-net.signal, net.label.casefold(), net.bssid))
+
+
+def parse_clients_output(text: str) -> dict[str, int]:
+    """Parse ``WT_CLIENTS bssid=... count=...`` lines into ``{bssid_key: count}``."""
+    counts: dict[str, int] = {}
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line.startswith("WT_CLIENTS "):
+            continue
+        kv = {m.group("key"): m.group("value") for m in _WT_KV_RE.finditer(line[len("WT_CLIENTS "):])}
+        bssid = kv.get("bssid", "").replace(":", "").replace("-", "").lower()
+        if len(bssid) != 12:
+            continue
+        try:
+            count = max(0, int(kv.get("count", "0")))
+        except ValueError:
+            continue
+        counts[bssid] = count
+    return counts
 
 
 class Board:
@@ -278,7 +504,165 @@ class Board:
                 f"{self.info.port} отвечает, но не печатает консоль Bruce "
                 f"(получено: {banner.strip()[:60]!r}) — возможно, плата занята")
         self.firmware = self._firmware_from(banner)
+        self.capabilities: BoardCapabilities | None = None
         return self
+
+    def probe_capabilities(self, *, timeout: float = 4.0) -> BoardCapabilities:
+        """Detect whether the board runs stock Bruce, legacy toolkit, or API v2."""
+        info_text = ""
+        wtinfo_text = ""
+        try:
+            info_text = self.send("info", timeout=timeout)
+        except BoardError:
+            pass
+        try:
+            wtinfo_text = self.send("wtinfo", timeout=timeout)
+        except BoardError:
+            pass
+        caps = parse_capabilities(info_text, wtinfo_text)
+        self.capabilities = caps
+        return caps
+
+    def scan_networks(self, *, timeout: float = 15.0) -> list[Network]:
+        """Scan nearby 2.4 GHz Wi-Fi networks using the stick's ``wtscan`` API."""
+        out = self.send("wtscan", timeout=timeout, idle_timeout=None)
+        lowered = out.lower()
+        if "command not found" in lowered:
+            raise BoardCommandError(
+                "Прошивка стика не поддерживает wtscan — обновите прошивку в Настройки → Стик."
+            )
+        if "WT_ERR" in out:
+            err_line = next((line.strip() for line in out.splitlines() if "WT_ERR" in line), out.strip())
+            raise BoardCommandError(err_line)
+        return parse_scan_output(out)
+
+    def scan_clients(self, channels: list[int] | None = None, *,
+                     dwell_ms: int = 350, timeout: float | None = None) -> dict[str, int]:
+        """Count active clients per BSSID on 2.4 GHz channels via ``wtclients``."""
+        ch_list: list[int] = []
+        if channels:
+            for ch in channels:
+                try:
+                    value = int(ch)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= value <= 13 and value not in ch_list:
+                    ch_list.append(value)
+        ch_arg = ",".join(str(c) for c in ch_list) if ch_list else "all"
+        dwell = max(100, min(10000, int(dwell_ms)))
+        wait = timeout if timeout is not None else max(10.0, (len(ch_list) or 13) * dwell / 1000.0 + 6.0)
+        out = self.send(f"wtclients {dwell} {ch_arg}", timeout=wait, idle_timeout=None)
+        lowered = out.lower()
+        if "command not found" in lowered:
+            raise BoardCommandError(
+                "Прошивка стика не поддерживает wtclients — обновите прошивку в Настройки → Стик."
+            )
+        if "WT_ERR" in out:
+            err_line = next((line.strip() for line in out.splitlines() if "WT_ERR" in line), out.strip())
+            raise BoardCommandError(err_line)
+        return parse_clients_output(out)
+
+    def deauth_ap(self, bssid: str, channel: int, seconds: int = 10,
+                  *, timeout: float | None = None) -> tuple[int, int]:
+        """Targeted broadcast deauth for one BSSID on channel 1..13 via ``wtdeauthap``."""
+        parts = [p for p in bssid.replace("-", ":").split(":") if p.strip()]
+        if len(parts) != 6 or not all(len(p) == 2 for p in parts):
+            raise BoardError(f"Некорректный BSSID: {bssid!r}")
+        mac = ":".join(p.upper() for p in parts)
+        if not 1 <= int(channel) <= 13:
+            raise BoardError(f"Канал {channel} вне диапазона 1..13 (ESP32 — только 2.4 ГГц)")
+        secs = max(1, min(120, int(seconds)))
+        wait = timeout if timeout is not None else float(secs + 12)
+        out = self.send(f"wtdeauthap {mac} {int(channel)} {secs}", timeout=wait, idle_timeout=None)
+        lowered = out.lower()
+        if "command not found" in lowered:
+            raise BoardCommandError(
+                "Прошивка стика не поддерживает wtdeauthap — обновите прошивку в Настройки → Стик."
+            )
+        match = _WT_DEAUTH_AP_RE.search(out)
+        if not match:
+            err_line = next((line.strip() for line in out.splitlines() if "WT_ERR" in line), _short(out))
+            raise BoardCommandError(err_line or "Плата не подтвердила deauth")
+        return int(match.group("frames")), int(match.group("secs"))
+
+    def capture_wep(self, bssid: str, channel: int, seconds: int = 30, *,
+                    on_packet: Callable[[object], None] | None = None,
+                    on_output: Callable[[str], None] | None = None,
+                    stop_check: Callable[[], bool] | None = None) -> list:
+        """Stream WEP-encrypted DATA frames for ``bssid`` via ``wtwep``."""
+        from .wep import WepPacket
+
+        if self._serial is None:
+            raise BoardError("порт не открыт")
+        parts = [p for p in bssid.replace("-", ":").split(":") if p.strip()]
+        if len(parts) != 6 or not all(len(p) == 2 for p in parts):
+            raise BoardError(f"Некорректный BSSID: {bssid!r}")
+        mac = ":".join(p.upper() for p in parts)
+        if not 1 <= int(channel) <= 13:
+            raise BoardError(f"Канал {channel} вне диапазона 1..13 (ESP32 — только 2.4 ГГц)")
+        secs = max(5, min(300, int(seconds)))
+        self._drain()
+        self.write_raw(f"wtwep {mac} {int(channel)} {secs}\r\n".encode("utf-8"))
+
+        deadline = time.monotonic() + secs + 12.0
+        buf = b""
+        packets: list[WepPacket] = []
+        sent_stop = False
+        bssid_key = mac.replace(":", "").lower()
+
+        while time.monotonic() < deadline:
+            if stop_check is not None and not sent_stop and stop_check():
+                try:
+                    self.write_raw(b"brkwep\r\n")
+                except BoardError:
+                    pass
+                sent_stop = True
+                deadline = min(deadline, time.monotonic() + 3.0)
+            try:
+                chunk = self._serial.read(4096)
+            except Exception as exc:
+                raise BoardError(f"чтение {self.info.port} прервано: {exc}") from exc
+            if not chunk:
+                time.sleep(0.01)
+                continue
+            buf += chunk
+            while b"\n" in buf:
+                raw_line, buf = buf.split(b"\n", 1)
+                line = raw_line.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                low = line.lower()
+                if "command not found" in low:
+                    self.wait_ready(timeout=2.0, initial=buf.decode("utf-8", "replace"))
+                    raise BoardCommandError(
+                        "Прошивка стика не поддерживает wtwep — обновите прошивку в Настройки → Стик."
+                    )
+                if line.startswith("WT_ERR"):
+                    self.wait_ready(timeout=2.0, initial=buf.decode("utf-8", "replace"))
+                    raise BoardCommandError(line)
+                if line.startswith("WT_WEP "):
+                    kv = {m.group("key"): m.group("value") for m in _WT_KV_RE.finditer(line[len("WT_WEP "):])}
+                    try:
+                        iv = bytes.fromhex(kv.get("iv", ""))
+                        cipher = bytes.fromhex(kv.get("hex", ""))
+                        key_id = int(kv.get("keyid", "0"))
+                    except ValueError:
+                        continue
+                    if len(iv) == 3 and len(cipher) >= 12:
+                        pkt = WepPacket(bssid=bssid_key, iv=iv, key_id=key_id, ciphertext=cipher)
+                        packets.append(pkt)
+                        if on_packet is not None:
+                            on_packet(pkt)
+                    continue
+                if on_output is not None and (line.startswith("WT_WEP_STAT") or line.startswith("WT_WEP_START")):
+                    on_output(line)
+                if line.startswith("WT_WEP_END"):
+                    if on_output is not None:
+                        on_output(line)
+                    self.wait_ready(timeout=2.0, initial=buf.decode("utf-8", "replace"))
+                    return packets
+        self.wait_ready(timeout=2.0, initial=buf.decode("utf-8", "replace"))
+        return packets
 
     def close(self) -> None:
         if self._serial is not None:
@@ -311,12 +695,14 @@ class Board:
         except Exception:
             pass
 
-    def send(self, command: str, *, timeout: float = DEFAULT_TIMEOUT) -> str:
+    def send(self, command: str, *, timeout: float = DEFAULT_TIMEOUT,
+             idle_timeout: float | None = 1.2) -> str:
         """Run one command, return everything up to the ready prompt.
 
         An empty ``command`` is how the board is woken: a bare newline makes it
         print its prompt without doing anything, which is also how a ping is
-        implemented.
+        implemented. Pass ``idle_timeout=None`` for silent blocking commands
+        like ``wtscan`` or ``wtdeauthap`` that only print after completing.
         """
         if self._serial is None:
             raise BoardError("порт не открыт")
@@ -342,10 +728,11 @@ class Board:
                 continue
             # No data. Give the board a moment: ``storage read`` of a real
             # capture dribbles out slowly, so silence is not yet an answer.
-            if idle_since is None:
-                idle_since = time.monotonic()
-            elif time.monotonic() - idle_since > 1.2:
-                break
+            if idle_timeout is not None:
+                if idle_since is None:
+                    idle_since = time.monotonic()
+                elif time.monotonic() - idle_since > idle_timeout:
+                    break
             time.sleep(0.06)
         return b"".join(chunks).decode("utf-8", "replace")
 
@@ -437,7 +824,8 @@ class Board:
         """
         if self._serial is None:
             raise BoardError("порт не открыт")
-        command = f"storage stream {path}".encode()
+        wire_path = f'"{path}"' if any(ch.isspace() for ch in path) else path
+        command = f"storage stream {wire_path}".encode()
         # A fixed budget is what truncated a capture that happened to be larger
         # than it: at 115200 baud a few kilobytes take seconds, and the wait
         # stopped counting on the clock rather than on the data.
@@ -479,6 +867,10 @@ class Board:
         if len(data) != payload_size:
             raise BoardError(
                 f"загрузка {path} оборвалась: получено {len(data)} из {payload_size} байт")
+        # Drain the trailing ``END <sent>\\r\\n# `` prompt so the next command
+        # in read_stored_captures() never reads stale trailer bytes.
+        tail = bytes(buf[header.end() + payload_size:])
+        self.wait_ready(timeout=2.0, initial=tail.decode("latin1", "replace"))
         if not data:
             raise BoardError(f"плата не вернула содержимое {path}")
         if not hc22000.looks_like_capture(data):
@@ -811,6 +1203,14 @@ def open_first() -> BoardOpenResult:
     """
     result = BoardOpenResult()
     candidates = find_boards()
+    preferred = _preferred_port()
+    if preferred:
+        # A port picked by hand is an answer to "which of these is my stick".
+        # Falling back to another serial device after it fails would talk to
+        # the wrong board and report its silence as the stick's.
+        picked = [info for info in candidates if info.port.casefold() == preferred.casefold()]
+        if picked:
+            candidates = picked
     if not candidates:
         result.reason = ("плата не подключена: COM-портов с известной платой нет")
         return result

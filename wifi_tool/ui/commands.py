@@ -12,10 +12,11 @@ from . import dialogs, navigation, state
 from .actions import Action, group_actions, key_of
 
 DESCRIPTIONS = {
-    "С чего начать": "Выбрать сценарий заново: что вы хотите проверить.",
     "Аудит": "Открыть сведения о выбранной сети и план проверки.",
     "Отчёт": "Открыть сведения о выбранной сети и план проверки.",
     "Ключи": "Посмотреть сохранённые профили и ключи Windows.",
+    "Стик и порт": "Выбрать COM-порт стика M5StickC и проверить связь с ним.",
+    "Захваты с платы": "Сохранённые файлы со стика и найденные в них пары EAPOL.",
     "Настройка": "Источник данных, метод, словарь и лимит времени.",
     "Параметры": "Изменить источник данных и параметры подбора.",
     "Файл захвата": "Выбрать готовый файл захвата .pcapng и сразу проверить его.",
@@ -77,7 +78,7 @@ def open_parameters() -> None:
     elif phase == "result" and state.result.peek() is not None:
         network = state.result.peek().network
     elif phase == "saved":
-        from .screens.saved import _selected_profile
+        from .pages.home.saved_view import _selected_profile
         from ..models import Network
 
         profile = _selected_profile()
@@ -110,27 +111,48 @@ def saved_action() -> tuple[Action, ...]:
 
 
 def available() -> list[Action]:
-    from . import board_captures, controller, forms
-    from .screens import audit, crack, crack_form, finder, result, saved, scan, start
+    """Every command for the current screen: local ones first, then the shared block.
+
+    The shared block is the same on every screen that is not a blocking flow --
+    same labels, same order, same descriptions. Screens differ only in their own
+    actions, which is what makes «the menu» one thing to learn instead of one per
+    screen.
+    """
+    from .pages.home import page as home_page, saved_view, spectrum_widget
+    from .pages.network import finder, overview, result, running, targets
+    from .pages.settings import help_tab, params_tab
+    from . import forms
+
+    def _picker_actions() -> list[Action]:
+        entries = state.file_entries.peek()
+        selected = min(state.file_selected.peek(), max(0, len(entries) - 1))
+        label = "Открыть папку" if entries and entries[selected].is_dir() else "Выбрать файл"
+        return [
+            Action(label, forms.choose_file, primary=True, enabled=bool(entries),
+                   identifier="primary", category="Основное"),
+            Action("На уровень выше", forms.list_parent, category="Переходы"),
+            Action("Назад", forms.close_picker, category="Переходы"),
+        ]
 
     phase = state.phase.peek()
     providers = {
-        "start": start.start_actions,
-        "scan": scan.scan_actions,
-        "audit": lambda: audit.audit_actions(
-            audit._blocker(state.audit_network.peek(), state.readiness.peek())
+        "start": home_page.home_actions,
+        "scan": home_page.scan_actions,
+        "audit": lambda: overview.audit_actions(
+            overview._blocker(state.audit_network.peek(), state.readiness.peek())
             if state.audit_network.peek() is not None else "Нет выбранной сети"),
-        "saved": saved.saved_actions,
-        "crack_form": lambda: crack_form.form_actions(
+        "saved": saved_view.saved_actions,
+        "crack_form": lambda: params_tab.form_actions(
             forms.start_problem() or state.form_error.peek()),
-        "file_picker": crack_form.picker_actions,
-        "method_help": crack_form.help_actions,
-        "capture_targets": lambda: crack_form.target_actions(len(state.capture_targets.peek())),
-        "crack": lambda: crack.crack_actions(not state.cancelled.peek()),
+        "file_picker": _picker_actions,
+        "method_help": help_tab.help_actions,
+        "capture_targets": lambda: targets.target_actions(len(state.capture_targets.peek())),
+        "crack": lambda: running.crack_actions(not state.cancelled.peek()),
         "result": lambda: result.result_actions(state.result.peek() is not None),
         "finder": finder.finder_actions,
+        "spectrum": spectrum_widget.spectrum_actions,
     }
-    local = providers.get(phase, scan.scan_actions)()
+    local = providers.get(phase, home_page.scan_actions)()
     items = [
         replace(item,
                 run=(confirm_exit if item.label == "Выход" else
@@ -139,40 +161,55 @@ def available() -> list[Action]:
                 category=item.category or "Основное")
         for item in local
     ]
-    if (phase not in ("crack", "file_picker", "capture_targets", "method_help")
-            and state.install_state.peek() != "working"):
-        global_items = [
-            Action("Захваты с платы", board_captures.browse,
-                   enabled=not controller._board_busy and (bool(state.board.peek()) or controller.board_is_plugged()),
-                   description="Сохранённые файлы со стика и найденные в них пары EAPOL.", category="Источники"),
-            Action("К списку сетей", controller.go_to_scan,
-                   description="Главный экран со всеми найденными сетями.", category="Переходы"),
-            Action("С чего начать", controller.open_start,
-                   description="Вернуться к выбору сценария и проверке компьютера.",
-                   category="Переходы"),
-            *saved_action(),
-            Action("Параметры", open_parameters,
-                   description=DESCRIPTIONS["Параметры"], category="Настройки"),
-            Action("Справка", forms.open_help,
-                   description=DESCRIPTIONS["Справка"], category="Сведения"),
-        ]
-        latest = state.last_result.peek() or state.result.peek()
-        if latest is not None and (phase != "result" or latest is not state.result.peek()):
-            global_items.append(Action(
-                "Последний результат", show_last_result,
-                description="Показать последний завершённый результат.", category="Переходы"))
+    if phase not in BLOCKING and state.install_state.peek() != "working":
         labels = {item.label for item in items}
-        items.extend(item for item in global_items if item.label not in labels
-                     and not (phase == "start" and item.label == "С чего начать")
-                     and not (phase == "scan" and item.label == "К списку сетей")
-                     and not (phase == "crack_form" and item.label == "Параметры")
-                     and not (item.label == "К списку сетей" and "К списку сетей" in labels)
-                     and not (phase == "saved" and item.label == "Ключи")
-                     and not (phase == "method_help" and item.label == "Справка"))
-    if not any(item.label == "Выход" for item in items):
-        items.append(Action("Выход", confirm_exit, danger=True,
-                            description=DESCRIPTIONS["Выход"], category="Приложение"))
+        items.extend(item for item in _shared_commands() if item.label not in labels)
     return group_actions(items)
+
+
+#: Views that own a blocking flow: a run in progress, a file dialog, a document.
+#: They get only their own commands -- yanking the user to the settings from
+#: inside a running capture would leave the operation running with nobody
+#: watching it.
+BLOCKING = navigation.BLOCKING
+
+
+def _shared_commands() -> list[Action]:
+    """The block every non-blocking screen shares, in one fixed order.
+
+    Order matters twice: it is what the user learns once and finds again
+    everywhere, and «Ключи» is last of the transitions on purpose, so Shift+Tab
+    from «Выход» reaches the same row on every screen.
+    """
+    from . import board_captures, board_setup, controller, forms
+
+    phase = state.phase.peek()
+    items = [
+        Action("Захваты с платы", board_captures.browse,
+               enabled=not controller._board_busy
+               and (bool(state.board.peek()) or controller.board_is_plugged()),
+               description=DESCRIPTIONS["Захваты с платы"], category="Источники"),
+    ]
+    if phase != "crack_form":
+        items.append(Action("Параметры", open_parameters,
+                            description=DESCRIPTIONS["Параметры"], category="Настройки"))
+    items.append(Action("Стик и порт", board_setup.open_board_setup,
+                        description=DESCRIPTIONS["Стик и порт"], category="Настройки"))
+    items.append(Action("Справка", forms.open_help,
+                        description=DESCRIPTIONS["Справка"], category="Сведения"))
+    if phase != "scan":
+        items.append(Action("К списку сетей", controller.go_to_scan,
+                            description=DESCRIPTIONS["К списку сетей"], category="Переходы"))
+    latest = state.last_result.peek() or state.result.peek()
+    if latest is not None and phase != "result":
+        items.append(Action("Последний результат", show_last_result,
+                            description="Показать последний завершённый результат.",
+                            category="Переходы"))
+    if phase != "saved":
+        items.extend(saved_action())
+    items.append(Action("Выход", confirm_exit, danger=True,
+                        description=DESCRIPTIONS["Выход"], category="Приложение"))
+    return items
 
 
 def open_menu() -> None:
@@ -181,24 +218,15 @@ def open_menu() -> None:
 
 
 def handle_global(event) -> bool:
+    """Global keys only. There is no command menu to open any more.
+
+    Every screen writes its own commands on itself (buttons, shortcuts), so F1
+    is not a navigation key. Ctrl+C stays: it is what a terminal user presses
+    to get out, and it asks before quitting.
+    """
     key = key_of(event)
-    ctrl = bool(getattr(event, "ctrl", False))
-    # A slash in a path, mask or search is ordinary text.
-    if key == "/" and state.phase.peek() == "scan":
-        from .screens.scan import _choices, focus_search
-        from .controls import peek_focus
-        if peek_focus("scan", _choices(), default="list") != "search":
-            event.stop_propagation()
-            focus_search()
-            return True
-        return False
-    slash = key == "/" and state.phase.peek() not in ("crack_form", "file_picker")
-    if key in ("f1", "menu") or (ctrl and key == "p") or slash:
+    if bool(getattr(event, "ctrl", False)) and key == "c":
         event.stop_propagation()
-        open_menu()
-        return True
-    if ctrl and key == "c":
-        event.stop_propagation()
-        confirm_stop() if state.phase.peek() == "crack" else confirm_exit()
+        confirm_exit()
         return True
     return False

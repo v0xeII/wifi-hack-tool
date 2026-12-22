@@ -51,5 +51,15 @@ _screen.png
 _tui_form_preview.txt
 AGENTS.md
 
+# Рабочие выгрузки сканов и подбора, которые кладутся в корень руками.
+# Это не исходники: они воспроизводятся запуском и не должны попадать в git.
+/candidates_*.txt
+/s_candidates.txt
+/s_profiles.txt
+/saved_keys.txt
+# Собранные exe: они прилагаются к релизу, а не коммитятся.
+/wifi-tool.exe
+/wifi-tool-v*.exe
+
 # Клон прошивки для совместной разработки (см. STACK.md).
 firmware/

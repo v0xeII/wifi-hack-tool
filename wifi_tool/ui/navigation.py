@@ -18,7 +18,7 @@ LABELS = {
     "audit": "Проверка сети",
     "saved": "Сохранённые сети",
     "crack_form": "Параметры",
-    "file_picker": "Файл",
+    "file_picker": "Выбор файла",
     "method_help": "Справка",
     "capture_targets": "Сеть из файла",
     "crack": "Подбор",
@@ -26,6 +26,41 @@ LABELS = {
     "finder": "Поиск устройства",
     "spectrum": "Спектр 2.4 ГГц",
 }
+
+#: The whole navigation surface: exactly three screens. Every phase is a view
+#: inside one of them -- a step of a flow, a picker, a running operation -- and
+#: never a fourth destination. The tab row in the header is drawn from this.
+PAGES = ("home", "network", "settings")
+PAGE_LABELS = {"home": "Главная", "network": "Сеть", "settings": "Настройки"}
+PAGE_OF = {
+    "start": "home", "scan": "home", "saved": "home", "spectrum": "home",
+    "audit": "network", "capture_targets": "network", "crack": "network",
+    "result": "network", "finder": "network",
+    "crack_form": "settings", "method_help": "settings",
+}
+
+#: Views that own a blocking flow: a run in progress, a file dialog, a document.
+#: The tab row and the command menu do not yank the user out of them.
+BLOCKING = ("crack", "file_picker", "capture_targets", "method_help")
+
+
+def page_of(phase: str) -> str:
+    """Which of the three screens owns ``phase``."""
+    return PAGE_OF.get(phase, "home")
+
+
+def current_page() -> str:
+    """The tab to highlight, including for the file picker.
+
+    The picker is a view of whichever screen opened it -- choosing a capture
+    from the settings must not look like leaving them -- so it reads the origin
+    recorded by :func:`wifi_tool.ui.forms.open_picker`.
+    """
+    phase = state.phase.peek()
+    if phase == "file_picker":
+        return page_of(state.picker_origin.peek() or "crack_form")
+    return page_of(phase)
+
 
 
 @dataclass(frozen=True)
@@ -51,6 +86,7 @@ def _leave() -> None:
 
     dialogs.clear()
     state.revealed_secret.set(None)
+    state.network_details_open.set(False)
     if state.phase.peek() == "crack_form":
         from .forms import save_draft
 
@@ -103,7 +139,7 @@ def back(fallback: str = "scan") -> None:
                 else:
                     getattr(state, name).set(value)
             if route.phase == "scan":
-                from .screens.scan import ensure_selection
+                from .pages.home.page import ensure_selection
                 ensure_selection()
             elif route.phase == "saved":
                 state.saved_selected.set(min(state.saved_selected.peek(), max(0, len(state.saved.peek()) - 1)))

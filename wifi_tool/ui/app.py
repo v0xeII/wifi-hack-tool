@@ -1,36 +1,28 @@
-"""Root component: picks a screen from the phase signal.
+"""Root component: exactly three screens.
 
-Phases include ``scan`` -> ``audit`` for the passive Wi-Fi report. The legacy
-capture flow remains available to its existing entry points.
+Главная is the network list, Сеть is one network with everything done to it,
+Настройки is everything configured. Every other view -- a picker, the help, a
+running capture, a result -- is drawn inside one of these by its page, and a
+dialog is a page under the same header rather than a floating window.
 
-The primary interactive flow is scan -> select -> passive audit report.
-
-Note: bootstrapping deliberately does **not** rely on ``on_mount``. Mount
-callbacks are not flushed by the headless test harness, and the root component
-must start working in every context. The renderer is bound in the component body
-(synchronous, reads no signals) and the boot task is started by ``main.py`` on the
-controller's background event loop because OpenTUI blocks while rendering.
+Why the boot task is started by ``main.py`` and not here: OpenTUI blocks while
+rendering, so the pipeline lives on its own event loop (see
+``wifi_tool.ui.controller``). Mount callbacks are also not flushed by the
+headless test harness, and the root must work in every context.
 """
 from __future__ import annotations
 
 from copy import copy
 
-from opentui import Box, Switch, component
+from opentui import Box, component
 from opentui import hooks
 from opentui.hooks import use_keyboard, use_paste, use_renderer, use_terminal_dimensions
 
 from . import commands, controller, dialogs, motion, navigation, state
 from .dialogs import DialogLayer
+from .pages import HomePage, NetworkPage, SettingsPage
 from .theme import CANVAS
-from .screens.crack import CrackScreen
-from .screens.audit import AuditScreen
-from .screens.result import ResultScreen
-from .screens.saved import SavedScreen
-from .screens.scan import ScanScreen
-from .screens.start import StartScreen
-from .screens.crack_form import CrackFormScreen, FilePickerScreen, CaptureTargetsScreen, MethodHelpScreen
-from .screens.finder import FinderScreen
-from .screens.spectrum import SpectrumScreen
+
 
 def _dispatch_key(event) -> None:
     if getattr(event, "event_type", "press") == "release":
@@ -42,7 +34,8 @@ def _dispatch_key(event) -> None:
     phase = state.phase.peek()
     default = "document" if phase == "method_help" else "list"
     aggregate = not dialogs.active() and phase in {
-        "scan", "saved", "file_picker", "capture_targets", "method_help"
+        "scan", "saved", "file_picker", "capture_targets", "method_help",
+        "finder", "spectrum",
     } and state.control_focus.peek().get(phase, default) == default
     if count == 1 or aggregate:
         _route_key(event)
@@ -83,28 +76,9 @@ def _dispatch_paste(event) -> None:
     event.stop_propagation()
 
 
-def _cases() -> dict:
-    # "setup" is gone: the component checklist and the cracking parameters were
-    # two screens answering one question, and they are merged into "crack_form".
-    return {
-        "start": StartScreen,
-        "saved": SavedScreen,
-        "scan": ScanScreen,
-        "audit": AuditScreen,
-        "crack": CrackScreen,
-        "crack_form": CrackFormScreen,
-        "method_help": MethodHelpScreen,
-        "file_picker": FilePickerScreen,
-        "capture_targets": CaptureTargetsScreen,
-        "result": ResultScreen,
-        "finder": FinderScreen,
-        "spectrum": SpectrumScreen,
-    }
-
-
 @component
 def App():
-    """Switch between the phases."""
+    """Draw one of the three screens."""
     use_keyboard(_dispatch_key)
     use_paste(_dispatch_paste)
     renderer = use_renderer()
@@ -113,18 +87,20 @@ def App():
     # always has a renderer to stop.
     controller.bind(renderer)
     motion.bind(renderer)
+    state.phase()
+    state.picker_origin()
     motion.context((state.phase.peek(), width, height))
 
-    if state.phase.peek() not in _cases():
-        navigation.home()
-
-    # Layout kwargs target the component's Mount. Anchor and size the Mount
-    # itself so both drawing and mouse hit testing reach the dialog. Omit the
-    # idle layer entirely so it cannot intercept clicks on the screen below.
-    children = [Switch(on=state.phase, cases=_cases())]
+    page = navigation.current_page()
+    if page == "settings":
+        content = SettingsPage()
+    elif page == "network":
+        content = NetworkPage()
+    else:
+        content = HomePage()
+    children = [content]
     if dialogs.stack():
         children.append(DialogLayer(position="absolute", top=0, left=0,
                                     width=width, height=height, z_index=3000))
-    return Box(*children,
-               width=width, height=height, overflow="hidden",
+    return Box(*children, width=width, height=height, overflow="hidden",
                background_color=CANVAS)

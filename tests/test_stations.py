@@ -42,6 +42,22 @@ def data(ap: bytes, station: bytes) -> bytes:
     return frame + b"\x00\x00" + b"\xaa\xaa\x03\x00\x00\x00\x08\x00" + b"\x08\x00"
 
 
+def data_to(ap: bytes, station: bytes, destination: bytes) -> bytes:
+    """A ToDS data frame whose destination is another client, not the AP."""
+    fc0 = (2 << 2) | (0x08 << 4)
+    fc1 = 0x01
+    frame = bytes([fc0, fc1]) + b"\x00\x00" + ap + station + destination + b"\x00\x00"
+    return frame + b"\x00\x00" + b"\xaa\xaa\x03\x00\x00\x00\x08\x00" + b"\x08\x00"
+
+
+def data_from(ap: bytes, station: bytes) -> bytes:
+    """A FromDS data frame: the AP is the transmitter, the station the receiver."""
+    fc0 = (2 << 2) | (0x08 << 4)
+    fc1 = 0x02  # From DS
+    frame = bytes([fc0, fc1]) + b"\x00\x00" + station + ap + ap + b"\x00\x00"
+    return frame + b"\x00\x00" + b"\xaa\xaa\x03\x00\x00\x00\x08\x00" + b"\x08\x00"
+
+
 def pcap(frames: list[bytes]) -> bytes:
     out = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 105)
     for i, f in enumerate(frames):
@@ -83,6 +99,24 @@ class StationTests(unittest.TestCase):
         found = stations.survey(self.root)
         self.assertEqual(found["aabbccddeeff"].devices, 1)
         self.assertEqual(found["0a0b0c0d0e0f"].devices, 1)
+
+    def test_a_client_to_client_frame_belongs_to_the_ap_not_the_other_client(self):
+        """ToDS addr3 is the destination; for peer traffic it is another client.
+
+        Reading it as the BSSID filed that client as an access point and
+        counted the real AP among its devices -- the counts in the list were
+        attached to the wrong network.
+        """
+        self.write("a.pcap", [data_to(AP, PLAIN, OTHER)])
+        found = stations.survey(self.root)
+        self.assertIn("aabbccddeeff", found)
+        self.assertNotIn("d8d668664347", found, "the destination client was taken for an AP")
+        self.assertEqual(found["aabbccddeeff"].devices, 2)
+
+    def test_ap_to_client_frames_use_addr2_as_the_network(self):
+        self.write("a.pcap", [data_from(AP, PLAIN)])
+        found = stations.survey(self.root)
+        self.assertEqual(found["aabbccddeeff"].devices, 1)
 
     def test_the_newest_capture_of_a_network_wins(self):
         self.write("old.pcap", [beacon(), data(AP, PLAIN), data(AP, OTHER)])

@@ -83,15 +83,24 @@ def _show_capture(capture: StoredCapture) -> None:
 
 
 def browse() -> None:
-    if controller._board_busy or state.phase.peek() == "crack":
+    if state.phase.peek() == "crack":
         return
-    controller._board_busy = True
+    wait_for_board = False
+    if controller._board_busy:
+        if state.live_clients_scanning.peek():
+            controller.cancel_live_clients()
+            wait_for_board = True
+        else:
+            return
+    else:
+        controller._board_busy = True
     loading = Action("Читаю сохранённые захваты…", lambda: None, enabled=False)
     dialogs.open_select("Захваты с платы", [loading], searchable=False)
     try:
-        controller._spawn(_load(loading))
+        controller._spawn(_load(loading, wait_for_board=wait_for_board))
     except Exception:
-        controller._board_busy = False
+        if not wait_for_board:
+            controller._board_busy = False
         dialogs.close()
         raise
 
@@ -101,7 +110,24 @@ def _still_loading(loading: Action) -> bool:
     return bool(layers and any(item is loading for item in layers[-1].items))
 
 
-async def _load(loading: Action) -> None:
+async def _load(loading: Action, *, wait_for_board: bool = False) -> None:
+    owned = not wait_for_board
+    if wait_for_board:
+        waited = 0.0
+        while controller._board_busy and waited < 6.0:
+            if not _still_loading(loading):
+                return
+            await asyncio.sleep(0.1)
+            waited += 0.1
+        if not _still_loading(loading):
+            return
+        if controller._board_busy:
+            dialogs.close()
+            _show_error("Плата занята другой операцией — повторите через пару секунд.")
+            return
+        controller._board_busy = True
+        owned = True
+
     captures = []
     error = ""
     transfer = asyncio.create_task(asyncio.to_thread(_read_board))
@@ -115,7 +141,8 @@ async def _load(loading: Action) -> None:
     except Exception as exc:
         error = str(exc) or type(exc).__name__
     finally:
-        controller._board_busy = False
+        if owned:
+            controller._board_busy = False
     if not _still_loading(loading):
         return
     dialogs.close()

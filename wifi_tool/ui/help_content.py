@@ -37,15 +37,55 @@ RUNTIME = MethodInfo("Лимит времени", "Секунды работы �
                      "лестница не добирает конца мутаций RockYou.")
 SAVED = MethodInfo("Сохранённые сети", "Ключи из доступных профилей Windows.",
                   "Без словаря и захвата.", "Только сети, к которым этот ПК уже подключался.")
+SCAN_SOURCE = MethodInfo(
+    "Сканирование",
+    "Откуда получать список сетей: автоматически (ПК + стик M5StickC), только со стика или только адаптером ПК.",
+    "Авторежим даёт максимум сетей и работает даже на ПК без Wi-Fi адаптера.",
+    "Стик M5StickC сканирует только 2.4 ГГц и требует прошивку WiFi Toolkit API v2.",
+)
+CAPTURE_SECONDS = MethodInfo(
+    "Захват, сек",
+    "Сколько секунд слушать эфир Wi-Fi адаптером при захвате рукопожатия или PMKID.",
+    "Короткий таймаут быстрее завершает неудачный захват.",
+    "Минимум 10 секунд; если клиент редко переподключается, нужно больше времени.",
+)
+BOARD_LISTEN_SECONDS = MethodInfo(
+    "Плата, сек",
+    "Сколько секунд ждать рукопожатие от стика M5StickC Plus 2 перед остановкой.",
+    "Позволяет подстроить ожидание под спящие устройства или быструю проверку.",
+    "Минимум 10 секунд; настраивается также через WIFI_TOOL_LISTEN_SECONDS.",
+)
+FINDER_SOUND = MethodInfo(
+    "Звук поиска",
+    "Звуковой сигнал (пищалка) при поиске Wi-Fi устройства по уровню RSSI.",
+    "Помогает искать устройство на слух без взгляда на экран.",
+    "Можно временно переключить клавишей S на экране поиска.",
+)
+REVEAL_SECRET = MethodInfo(
+    "Пароль сразу",
+    "Показывать ли найденный пароль открыто на экране результата без дополнительного клика.",
+    "Удобно для быстрой проверки в личной среде.",
+    "В публичном месте безопаснее оставлять выключенным и открывать вручную.",
+)
 
 
 def contextual_info(field: str, values: dict) -> MethodInfo:
+    if field == "scan_source":
+        return SCAN_SOURCE
     if field in ("source", "capture", "bssid"):
         return SOURCES.get(values.get("source"), SOURCES["file"])
     if field in ("rules", "rules_path"):
         return RULES
     if field == "runtime":
         return RUNTIME
+    if field == "capture_seconds":
+        return CAPTURE_SECONDS
+    if field == "board_listen_seconds":
+        return BOARD_LISTEN_SECONDS
+    if field == "finder_sound":
+        return FINDER_SOUND
+    if field == "reveal_secret":
+        return REVEAL_SECRET
     if field == "deauth":
         from .forms import DEAUTH
 
@@ -60,8 +100,9 @@ def document() -> list[tuple[str, str]]:
         ("WPA3-SAE и Enterprise этим подбором не проверяются.", "minus"),
         ("", "text"),
     ]
-    for entry in (SOURCES["file"], SOURCES["live"], METHODS["quick"], METHODS["rockyou"],
-                  METHODS["custom"], METHODS["mask"], RULES, RUNTIME, SAVED):
+    for entry in (SCAN_SOURCE, SOURCES["file"], SOURCES["live"], CAPTURE_SECONDS, BOARD_LISTEN_SECONDS,
+                  METHODS["quick"], METHODS["rockyou"], METHODS["custom"], METHODS["mask"],
+                  RULES, RUNTIME, FINDER_SOUND, REVEAL_SECRET, SAVED):
         rows.extend([(entry.title, "title"), (entry.description, "text"),
                      ("Плюс: " + entry.advantage, "plus"),
                      ("Минус: " + entry.limitation, "minus"), ("", "text")])

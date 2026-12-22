@@ -14,17 +14,49 @@ ASSETS_DIR = PROJECT_ROOT / "assets"
 #: are put. Inside the project on purpose: the user asked for the program to
 #: keep its own files, and a capture is a thing you may need to send someone or
 #: re-open later -- the temp directory is cleared by Windows on its own schedule
-#: and without warning.
+#: and without warning. When this folder is not writable (an exe started from
+#: Program Files, a read-only install), :func:`ensure_captures_dir` falls back
+#: to the per-user folder instead of losing the capture.
 CAPTURES_DIR = PROJECT_ROOT / "captures"
+
+#: Answer to "can we write next to the app?", probed once per process.
+_captures_writable: bool | None = None
+
+
+def _can_write(folder: Path) -> bool:
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        probe = folder / ".write-test"
+        probe.write_bytes(b"")
+        probe.unlink()
+    except OSError:
+        return False
+    return True
 
 
 def ensure_captures_dir() -> Path:
-    """Create and return the captures folder, tolerating a read-only install."""
+    """Create and return the captures folder, tolerating a read-only install.
+
+    Next to the app by default. If that location refuses writes -- the usual
+    case for an exe someone dropped into Program Files -- the same folder under
+    ``%LOCALAPPDATA%\\WifiTool`` is used, so a capture is never lost just
+    because the program was installed somewhere only an administrator can
+    write. The answer is cached: this is called from scanning and capture paths
+    that run in a loop.
+    """
+    global _captures_writable
+    if _captures_writable is None:
+        _captures_writable = _can_write(CAPTURES_DIR)
+    if _captures_writable:
+        return CAPTURES_DIR
+    from . import first_run
+
+    fallback = first_run.state_dir() / "captures"
     try:
-        CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
+        fallback.mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
-    return CAPTURES_DIR
+    return fallback
 
 #: Dictionary file names accepted for the main wordlist, best first. These live
 #: here, not in the settings form, because both the form and the pipeline have

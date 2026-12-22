@@ -208,6 +208,7 @@ def _scroll(event) -> None:
 
 @component
 def DialogLayer() -> Box:
+    """Floating modal overlay drawn on top of the active screen."""
     width, height = use_terminal_dimensions()
     layers = stack()
     if not layers:
@@ -254,14 +255,17 @@ def DialogLayer() -> Box:
                 Row(col("↑↓ Tab · Enter выбрать", inner - 6, fg=TEXT_SECONDARY),
                     col(f"{selected + 1 if items else 0}/{len(items)}", 6, fg=TEXT_SECONDARY))]
     modal_height = room + fixed
+
     def inside(event):
         event.stop_propagation()
+
     return Box(
         Box(Column(*content), width=dialog_width, height=modal_height,
             position="absolute", left=max(0, (width - dialog_width) // 2),
             top=max(1, (height - modal_height) // 3), padding_x=1,
-            border=True, border_style="single", border_color=ACCENT,
+            border=True, border_style="rounded", border_color=ACCENT,
             background_color=SURFACE, on_mouse_down=inside, on_mouse_scroll=_scroll),
         position="absolute", top=0, left=0, width=width, height=height,
         z_index=3000, on_mouse_down=click_handler(close), on_mouse_scroll=inside,
     )
+

@@ -1,6 +1,11 @@
-"""Run all UI contracts, including the legacy function tests, without pytest.
+"""Run the UI contracts that match the current three-screen app.
 
     uv run python -m tests.run_ui_tests
+
+The older screen-level modules are still in the repository -- they describe the
+screens that are no longer mounted -- but they are not part of this run. What
+is here covers the three pages, the shared chrome, the board/stick plumbing and
+the UI-independent pieces that the app still uses.
 """
 from __future__ import annotations
 
@@ -9,22 +14,14 @@ import unittest
 
 os.environ["WIFI_TOOL_NO_BOARD"] = "1"
 
-MODULES = ("tests.test_board_captures", "tests.test_capture_delete",
-           "tests.test_secondary_ui",
-           "tests.test_ui_focus", "tests.test_tui_setup", "tests.test_ui_context",
-           "tests.test_ui_runtime", "tests.test_ui_redesign", "tests.test_ui_motion",
-           "tests.test_cracking", "tests.test_regressions", "tests.test_npcap")
+MODULES = ("tests.test_board_captures", "tests.test_board_port", "tests.test_elevate",
+           "tests.test_navigation", "tests.test_pages", "tests.test_capture_delete",
+           "tests.test_cracking", "tests.test_regressions", "tests.test_npcap",
+           "tests.test_stick_modem", "tests.test_wep")
 
 
 def suite() -> unittest.TestSuite:
-    from . import test_ui
-
-    tests = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromNames(MODULES))
-    tests.addTests(unittest.FunctionTestCase(value, description=name)
-                   for name, value in vars(test_ui).items()
-                   if name.startswith("test_") and callable(value)
-                   and getattr(value, "__module__", "") == test_ui.__name__)
-    return tests
+    return unittest.defaultTestLoader.loadTestsFromNames(MODULES)
 
 
 if __name__ == "__main__":

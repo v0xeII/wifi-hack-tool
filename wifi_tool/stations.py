@@ -59,9 +59,12 @@ def is_randomised(mac: bytes) -> bool:
 def _raw_station_for(path: Path) -> dict[str, tuple[set[str], set[str]]]:
     """{bssid: (all client MACs, randomised ones among them)} for one capture.
 
-    The raw sets, not yet collapsed to counts: :func:`_station_for` reduces
-    them for the survey, and :func:`known_clients` reads the MACs themselves
-    so a retry can target the devices this capture already proved are there.
+    The BSSID comes from the 802.11 DS bits, not from "addr3 unless it is
+    broadcast". In a ToDS frame (client -> AP) addr3 is the *destination*, which
+    is the AP for ordinary traffic but another client for peer traffic forwarded
+    by the AP -- taking it as the BSSID filed that client as an access point and
+    counted the real AP as one of its devices. The DS bits name the roles
+    exactly: ToDS means addr1 is the BSSID, FromDS means addr2 is.
     """
     out: dict[str, tuple[set[str], set[str]]] = {}
     try:
@@ -73,12 +76,22 @@ def _raw_station_for(path: Path) -> dict[str, tuple[set[str], set[str]]]:
         frame = hc22000.strip_radiotap(data)
         if len(frame) < 24 or ((frame[0] >> 2) & 0x03) != 2:
             continue
+        to_ds, from_ds = bool(frame[1] & 0x01), bool(frame[1] & 0x02)
         addr1, addr2, addr3 = frame[4:10], frame[10:16], frame[16:22]
-        bssid = addr3 if addr3 != _BROADCAST else addr2
+        if to_ds and not from_ds:
+            bssid, others = addr1, (addr2, addr3)
+        elif from_ds and not to_ds:
+            bssid, others = addr2, (addr1, addr3)
+        elif not to_ds and not from_ds:
+            bssid, others = addr3, (addr1, addr2)
+        else:
+            # WDS: there is no single BSSID. The receiver is the closest thing
+            # to one, and the transmitter is the device worth counting.
+            bssid, others = addr1, (addr2,)
         if bssid == _BROADCAST:
             continue
         entry = out.setdefault(bssid.hex(), (set(), set()))
-        for mac in {addr1, addr2} - {bssid, _BROADCAST}:
+        for mac in set(others) - {bssid, _BROADCAST}:
             entry[0].add(mac.hex())
             if is_randomised(mac):
                 entry[1].add(mac.hex())
@@ -91,12 +104,23 @@ def _station_for(path: Path) -> dict[str, tuple[int, int]]:
             for bssid, (macs, randomised) in _raw_station_for(path).items()}
 
 
-def _has_hash(path: Path) -> bool:
+def _hashed_bssids(path: Path) -> set[str]:
+    """The BSSIDs in this capture that convert into a crackable record.
+
+    Per BSSID, not per file: a capture of a busy channel can hold three access
+    points, and marking all three as "hash in hand" because one of them had a
+    handshake credits two networks with something they do not have.
+    """
     try:
         report = hc22000.convert(path)
     except (hc22000.CaptureFormatError, OSError, ValueError):
-        return False
-    return report.ok
+        return set()
+    found: set[str] = set()
+    for line in report.pmkid + report.eapol:
+        parts = line.split("*")
+        if len(parts) > 3 and parts[3]:
+            found.add(parts[3].lower())
+    return found
 
 
 #: Parsing a capture is not free, and a scan redraws constantly. Keyed on what
@@ -126,17 +150,18 @@ def survey(directory: Path | None = None) -> dict[str, StationInfo]:
         found = _station_for(path)
         if not found:
             continue
-        # Whether the hash is in hand has to be asked of *this* file. Asked of
-        # whichever capture happened to sort last, it would credit a network
-        # with a hash that lives in some other network's capture.
-        cracked = _has_hash(path)
+        # Whether the hash is in hand has to be asked of *this* file, and of
+        # this BSSID inside it. Asked of whichever capture happened to sort
+        # last, it would credit a network with a hash that lives in some other
+        # network's capture.
+        cracked = _hashed_bssids(path)
         for bssid, (devices, randomised) in found.items():
             # The most recent capture of a network supersedes the older ones:
             # what is on it now is what an attack has to deal with now.
             if bssid in newest and newest[bssid].captured_at > stamp:
                 continue
             newest[bssid] = StationInfo(devices=devices, randomised=randomised,
-                                         captured_at=stamp, has_hash=cracked)
+                                         captured_at=stamp, has_hash=bssid in cracked)
     _CACHE = (key, newest)
     return newest
 

@@ -16,7 +16,7 @@ from wifi_tool import assets, capturer, converter, hc22000, pipeline, profiles
 from wifi_tool.models import CrackResult, Network
 from wifi_tool.options import CrackOptions
 from wifi_tool.ui import controller, state
-from wifi_tool.ui.screens import result as result_screen
+from wifi_tool.ui.pages.network import result as result_screen
 from . import test_hc22000 as frames
 from opentui.testing import test_render
 from wifi_tool.ui.app import App
@@ -213,7 +213,7 @@ class VerifyCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.error)
 
     async def test_the_result_screen_offers_the_button_only_for_an_unverified_key(self):
-        from wifi_tool.ui.screens import result as result_screen
+        from wifi_tool.ui.pages.network import result as result_screen
 
         state.result.set(CrackResult(network=self.net, password="Candidate1", method="ключ Windows",
                                      success=False, verified=False))
@@ -227,7 +227,7 @@ class VerifyCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Повторный захват", [a.label for a in result_screen.result_actions()])
 
     async def test_clicking_it_starts_a_capture_against_the_right_candidate(self):
-        from wifi_tool.ui.screens import result as result_screen
+        from wifi_tool.ui.pages.network import result as result_screen
 
         state.result.set(CrackResult(network=self.net, password="Candidate1", method="ключ Windows",
                                      success=False, verified=False))

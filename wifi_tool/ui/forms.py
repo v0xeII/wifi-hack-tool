@@ -4,11 +4,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Optional
 
-from .. import app_dir
+from .. import app_dir, settings
 from ..options import (CrackOptions, WORDLIST_NAMES, find_quick_wordlist,
                        find_wordlist)
-from . import controls, dialogs, navigation, state
-from .actions import Action, CHOOSE
+from . import controls, navigation, state
+from .actions import CHOOSE
 from .help_content import MethodInfo
 
 ROOT = app_dir()
@@ -52,62 +52,61 @@ def save_draft() -> None:
 
 
 def open_choice(field: str) -> None:
-    from . import help_content
-
+    """Cycle a choice field inline — no popup dialog."""
     if field == "advanced":
         state.form_advanced.set(not state.form_advanced.peek())
         return
-    values = state.form_values.peek()
-    variants = {
-        "source": [("file", "Файл захвата"), ("live", "Захват сети")],
-        "mode": [(mode, MODE_LABELS[mode]) for mode in MODES],
-        "rules": [(False, "Мутации выключены"), (True, "Мутации включены")],
-        "deauth": [(False, "Ждать переподключения"),
-                   (True, "Отвалить клиентов (deauth)")],
-    }.get(field, [])
-    items = []
-    for value, label in variants:
-        info = help_content.contextual_info(field, {**values, field: value})
-        enabled = not (field == "source" and value == "live"
-                       and state.form_network.peek() is None)
-        description = ("" if enabled
-                       else "Сначала выберите сеть")
-        items.append(Action(label, lambda value=value: set_value(field, value),
-                            enabled=enabled, description=description))
-    current = next((i for i, (value, _) in enumerate(variants)
-                    if value == values.get(field)), 0)
-    title = {"source": "Источник данных", "mode": "Метод подбора",
-             "rules": "Мутации словаря",
-             "deauth": "Как дождаться рукопожатия"}.get(field, "Выбор значения")
-    dialogs.open_select(title, items, selected=current)
+    toggle(field, 1)
 
 
 def open_form(network=None, *, options: CrackOptions | None = None, capture: str = "") -> None:
     navigation.push("crack_form")
     restore = options is None and not capture
-    options = options or CrackOptions(use_rules=False)
-    # Keep the target the user picked. Switching the source to "file" because
-    # live capture is unavailable silently retargets the run -- the form then
-    # submits a capture path nobody chose -- so the blocker is explained in the
-    # message line and the source stays on the network they selected.
-    source = "live" if network and not capture else "file"
-    mode = "mask" if options.mask else ("custom" if options.wordlist else "rockyou")
-    # Recognise the discovered files, not two hardcoded names: a wordlist the
-    # pipeline accepted used to show up here as "Свой словарь" with an empty
-    # field, and re-picking it there failed validation.
-    if options.wordlist is not None:
-        if options.wordlist == find_wordlist(ASSETS_DIR):
-            mode = "rockyou"
-        elif options.wordlist == find_quick_wordlist(ASSETS_DIR):
-            mode = "quick"
-    state.form_values.set({"source": source, "capture": capture, "mode": mode,
-                           "wordlist": str(options.wordlist or ""), "mask": options.mask or "MyHome?d?d",
-                           "runtime": str(options.runtime), "rules": options.use_rules,
-                           "rules_path": str(options.rules or ""),
-                           "bssid": options.bssid or (network.bssid if network else ""),
-                           "deauth": options.deauth})
+    persisted = settings.all_values()
+    if options is None:
+        source = "live" if network and not capture else "file"
+        mode = persisted["mode"]
+        wordlist_str = persisted["wordlist"]
+        mask_str = persisted["mask"]
+        runtime_str = str(persisted["runtime"])
+        use_rules = bool(persisted["use_rules"])
+        rules_str = persisted["rules_path"]
+        bssid_str = network.bssid if network else ""
+        deauth_val = bool(persisted["deauth"])
+    else:
+        source = "live" if network and not capture else "file"
+        mode = "mask" if options.mask else ("custom" if options.wordlist else "rockyou")
+        if options.wordlist is not None:
+            if options.wordlist == find_wordlist(ASSETS_DIR):
+                mode = "rockyou"
+            elif options.wordlist == find_quick_wordlist(ASSETS_DIR):
+                mode = "quick"
+        wordlist_str = str(options.wordlist or "")
+        mask_str = options.mask or persisted["mask"] or "MyHome?d?d"
+        runtime_str = str(options.runtime)
+        use_rules = bool(options.use_rules)
+        rules_str = str(options.rules or "")
+        bssid_str = options.bssid or (network.bssid if network else "")
+        deauth_val = bool(options.deauth)
+    state.form_values.set({
+        "scan_source": persisted["scan_source"],
+        "source": source,
+        "capture": capture,
+        "capture_seconds": str(persisted["capture_seconds"]),
+        "board_listen_seconds": str(persisted["board_listen_seconds"]),
+        "deauth": deauth_val,
+        "bssid": bssid_str,
+        "mode": mode,
+        "wordlist": wordlist_str,
+        "mask": mask_str,
+        "rules": use_rules,
+        "rules_path": rules_str,
+        "runtime": runtime_str,
+        "finder_sound": bool(persisted["finder_sound"]),
+        "reveal_secret": bool(persisted["reveal_secret"]),
+    })
     state.form_network.set(network)
-    state.form_advanced.set(bool(options.use_rules or options.rules or options.bssid))
+    state.form_advanced.set(True)
     state.form_focus.set(1 if source == "file" else 0)
     state.form_cursor.set(len(capture))
     state.form_select_all.set(False)
@@ -115,34 +114,40 @@ def open_form(network=None, *, options: CrackOptions | None = None, capture: str
     state.form_error.set("")
     draft = state.form_drafts.peek().get(_draft_key(network)) if restore else None
     if draft:
-        state.form_advanced.set(draft[3] if len(draft) > 3 else False)
-        state.form_values.set(dict(draft[0]))
+        merged = dict(state.form_values.peek())
+        merged.update(draft[0])
+        state.form_advanced.set(True)
+        state.form_values.set(merged)
         state.form_focus.set(min(draft[1], len(fields()) - 1))
         state.form_cursor.set(draft[2])
         state.form_error.set("")
 
 
 def fields() -> list[tuple[str, str, str]]:
+    """Every configurable parameter, directly visible and grouped without popups."""
     values = state.form_values.peek()
-    rows = [("source", "Источник", "choice")]
+    rows = [("scan_source", "Сканирование", "choice"), ("source", "Источник", "choice")]
     if values.get("source") == "file":
         rows.append(("capture", "Захват", "file"))
-    rows.append(("mode", "Подбор", "choice"))
+    rows.append(("capture_seconds", "Захват, сек", "text"))
+    rows.append(("board_listen_seconds", "Плата, сек", "text"))
+    rows.append(("deauth", "Deauth", "choice"))
+    if values.get("source") == "file":
+        rows.append(("bssid", "BSSID", "text"))
+    rows.append(("mode", "Метод", "choice"))
     if values.get("mode") == "custom":
         rows.append(("wordlist", "Словарь", "file"))
     elif values.get("mode") == "mask":
         rows.append(("mask", "Маска", "text"))
-    rows.append(("runtime", "Лимит, сек", "text"))
-    rows.append(("advanced", "Дополнительно", "choice"))
-    if state.form_advanced.peek() and values.get("source") == "live":
-        rows.append(("deauth", "Отвалить клиентов", "choice"))
-    if state.form_advanced.peek() and values.get("mode") != "mask":
+    if values.get("mode") != "mask":
         rows.append(("rules", "Мутации", "choice"))
         if values.get("rules"):
             rows.append(("rules_path", "Правила", "file"))
-    if state.form_advanced.peek() and values.get("source") == "file":
-        rows.append(("bssid", "BSSID", "text"))
+    rows.append(("runtime", "Лимит, сек", "text"))
+    rows.append(("finder_sound", "Звук поиска", "choice"))
+    rows.append(("reveal_secret", "Пароль сразу", "choice"))
     rows.append(("start", "Запуск", "button"))
+    rows.append(("reset", "Сброс", "button"))
     return rows
 
 
@@ -155,6 +160,50 @@ def focus(index: int) -> None:
     state.form_select_all.set(False)
 
 
+def _persist_field(key: str, value) -> None:
+    """Persist user preferences into settings.json immediately when valid."""
+    if key == "scan_source":
+        settings.set_scan_source(str(value))
+    elif key == "mode":
+        settings.set_mode(str(value))
+    elif key == "wordlist":
+        settings.set_wordlist(str(value))
+    elif key == "mask":
+        settings.set_mask(str(value))
+    elif key == "rules":
+        settings.set_use_rules(bool(value))
+    elif key == "rules_path":
+        settings.set_rules_path(str(value))
+    elif key == "deauth":
+        settings.set_deauth(bool(value))
+    elif key == "finder_sound":
+        settings.set_finder_sound(bool(value))
+        state.finder_sound.set(bool(value))
+    elif key == "reveal_secret":
+        settings.set_reveal_secret(bool(value))
+    elif key == "runtime":
+        try:
+            num = int(str(value).strip())
+            if num > 0:
+                settings.set_runtime(num)
+        except ValueError:
+            pass
+    elif key == "capture_seconds":
+        try:
+            num = int(str(value).strip())
+            if num >= 10:
+                settings.set_capture_seconds(num)
+        except ValueError:
+            pass
+    elif key == "board_listen_seconds":
+        try:
+            num = int(str(value).strip())
+            if num >= 10:
+                settings.set_board_listen_seconds(num)
+        except ValueError:
+            pass
+
+
 def set_value(key: str, value) -> None:
     if key in ("rules", "rules_path", "bssid") and value:
         state.form_advanced.set(True)
@@ -162,6 +211,49 @@ def set_value(key: str, value) -> None:
     values[key] = value
     state.form_values.set(values)
     state.form_error.set("")
+    _persist_field(key, value)
+    if key in ("mode", "wordlist", "mask", "rules", "rules_path", "runtime", "deauth"):
+        try:
+            from . import controller
+            controller.configure_cracking(_options(values))
+        except (ValueError, OSError):
+            pass
+
+
+def reset_settings() -> None:
+    """Reset all persisted settings and reload the current form."""
+    from . import controller
+
+    settings.reset_defaults()
+    controller.configure_cracking(CrackOptions())
+    state.form_drafts.set({})
+    network = state.form_network.peek()
+    capture = state.form_values.peek().get("capture", "")
+    persisted = settings.all_values()
+    source = "live" if network and not capture else "file"
+    state.form_values.set({
+        "scan_source": persisted["scan_source"],
+        "source": source,
+        "capture": capture,
+        "capture_seconds": str(persisted["capture_seconds"]),
+        "board_listen_seconds": str(persisted["board_listen_seconds"]),
+        "deauth": bool(persisted["deauth"]),
+        "bssid": network.bssid if network else "",
+        "mode": persisted["mode"],
+        "wordlist": persisted["wordlist"],
+        "mask": persisted["mask"],
+        "rules": bool(persisted["use_rules"]),
+        "rules_path": persisted["rules_path"],
+        "runtime": str(persisted["runtime"]),
+        "finder_sound": bool(persisted["finder_sound"]),
+        "reveal_secret": bool(persisted["reveal_secret"]),
+    })
+    state.finder_sound.set(bool(persisted["finder_sound"]))
+    state.form_error.set("")
+    state.form_focus.set(0)
+    state.form_cursor.set(0)
+    state.form_select_all.set(False)
+    state.push_log("Настройки сброшены к значениям по умолчанию")
 
 
 def clear_current_field() -> None:
@@ -177,13 +269,20 @@ def toggle(key: str, direction: int = 1) -> None:
     values = state.form_values.peek()
     if key == "advanced":
         state.form_advanced.set(not state.form_advanced.peek())
+    elif key == "scan_source":
+        order = ("auto", "stick", "pc")
+        current = values.get(key, "auto")
+        idx = order.index(current) if current in order else 0
+        set_value(key, order[(idx + direction) % len(order)])
     elif key == "source":
         if state.form_network.peek() is not None:
             set_value(key, "live" if values.get(key) == "file" else "file")
     elif key == "mode":
-        set_value(key, MODES[(MODES.index(values.get(key, "rockyou")) + direction) % len(MODES)])
-    elif key == "rules":
-        set_value(key, not values.get(key))
+        current = values.get(key, "rockyou")
+        idx = MODES.index(current) if current in MODES else 0
+        set_value(key, MODES[(idx + direction) % len(MODES)])
+    elif key in ("rules", "deauth", "finder_sound", "reveal_secret"):
+        set_value(key, not bool(values.get(key)))
     state.form_focus.set(min(state.form_focus.peek(), len(fields()) - 1))
 
 
@@ -252,7 +351,12 @@ def on_key(event) -> None:
         elif kind == "file":
             open_picker_for(field)
         elif kind == "button":
-            submit()
+            if field == "reset":
+                reset_settings()
+            elif field == "back":
+                go_back()
+            else:
+                submit()
         else:
             focus(index + 1)
     elif key in ("left", "right") and kind == "choice":
@@ -315,6 +419,20 @@ def _options(values: dict) -> CrackOptions:
         runtime = int(values.get("runtime", ""))
     except (ValueError, TypeError) as exc:
         raise ValueError("Лимит времени: введи целое число секунд") from exc
+    if "capture_seconds" in values:
+        try:
+            cap_sec = int(values.get("capture_seconds", ""))
+        except (ValueError, TypeError) as exc:
+            raise ValueError("Таймаут захвата: введи целое число секунд (≥ 10)") from exc
+        if cap_sec < 10:
+            raise ValueError("Таймаут захвата должен быть не меньше 10 секунд")
+    if "board_listen_seconds" in values:
+        try:
+            board_sec = int(values.get("board_listen_seconds", ""))
+        except (ValueError, TypeError) as exc:
+            raise ValueError("Ожидание платы: введи целое число секунд (≥ 10)") from exc
+        if board_sec < 10:
+            raise ValueError("Ожидание платы должно быть не меньше 10 секунд")
     options = CrackOptions(wordlist=wordlist, mask=values.get("mask") if mode == "mask" else None,
                            runtime=runtime,
                            use_rules=bool(values.get("rules")) and mode != "mask",
@@ -353,18 +471,18 @@ def _source(values: dict, ready=None):
     if values.get("source") == "file":
         if ready is not None and not ready.hashcat:
             raise ValueError("Не установлена программа подбора. "
-                             "Нажмите F1 и выберите «Установить компоненты».")
+                             "Откройте Настройки → Зависимости.")
         return target
     network = target
     if ready is None:
         raise ValueError("Компьютер ещё проверяется. Подождите пару секунд.")
     if ready.capture_problem:
         # The raw driver sentence is technical and long; the screen shows this
-        # instead, and the exact original stays in «Компоненты».
+        # instead, and the exact original stays in «Зависимости».
         from . import plain
 
         raise ValueError(f"{plain.capture_fact(ready).todo} "
-                         "Точная причина — F1 → Компоненты.")
+                         "Точная причина — Настройки → Зависимости.")
     if ready.backend and ready.backend.needs_channel and not network.channel:
         raise ValueError("Не удалось определить канал сети. "
                          "Обновите список и выберите сеть заново.")
@@ -396,6 +514,10 @@ def problem_field(problem: str) -> str:
     text = problem.casefold()
     if "программа подбора" in text or "hashcat" in text or "компоненты" in text:
         return "source"
+    if "ожидание платы" in text or "плата" in text:
+        return "board_listen_seconds"
+    if "таймаут захвата" in text:
+        return "capture_seconds"
     if "лимит" in text:
         return "runtime"
     if "маск" in text:
@@ -463,7 +585,7 @@ def _check_target(values: dict):
         if capture is None:
             raise ValueError(
                 "Файл не выбран. Нажмите Enter в строке «Захват» и укажите файл: "
-                ".pcapng, .pcap или .22000. Откуда его взять — F1 → Справка."
+                ".pcapng, .pcap или .22000. Откуда его взять — Настройки → Справка."
             )
         if not capture.is_file():
             raise ValueError(f"Файл захвата не найден: {capture}")
@@ -475,8 +597,8 @@ def _check_target(values: dict):
         raise ValueError("Для выбранной схемы защиты этот подбор недоступен")
     if not network.bssid:
         raise ValueError(
-            "Не удалось определить адрес сети. Вернитесь к списку, нажмите "
-            "F1 → «Обновить» и выберите сеть заново."
+            "Не удалось определить адрес сети. Откройте Главная, нажмите "
+            "R для обновления и выберите сеть заново."
         )
     return network
 
@@ -499,15 +621,13 @@ def _launch(options: CrackOptions, values: dict, ready) -> None:
 
 def open_help() -> None:
     state.help_scroll.set(0)
+    state.settings_tab.set("help")
     navigation.push("method_help")
 
 
 def close_help() -> None:
-    """Leave the help, keeping every field exactly as it was typed.
-
-    Help is a detour, not a step: losing a half-written mask on the way back
-    would make it something nobody opens twice.
-    """
+    """Leave the help, keeping every field exactly as it was typed."""
+    state.settings_tab.set("params")
     navigation.back("crack_form")
 
 
@@ -601,6 +721,7 @@ def open_picker(field: str) -> None:
     # Any other route into the picker is a form field: clear the routing so a
     # previous "pick and run" cannot hijack this one.
     _after_pick = None
+    state.picker_origin.set(state.phase.peek())
     state.file_field.set(field)
     current = _path(str(state.form_values.peek().get(field, "")))
     directory = current if current and current.is_dir() else current.parent if current else ROOT

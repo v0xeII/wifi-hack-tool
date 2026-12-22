@@ -261,7 +261,7 @@ class AnimationTests(unittest.TestCase):
 class OverlayMouseTests(unittest.IsolatedAsyncioTestCase):
     async def test_keyboard_menu_and_modal_mouse_actions_run_once(self):
         from opentui.testing import test_render
-        from .test_tui_setup import native_input
+        from .ui_helpers import native_input
         from wifi_tool.ui import dialogs, forms
         from wifi_tool.ui.actions import Action
         from wifi_tool.ui.app import App
@@ -282,7 +282,9 @@ class OverlayMouseTests(unittest.IsolatedAsyncioTestCase):
                     view.render_frame()
                     self.assertTrue(dialogs.active())
                     self.assertIn("Команды", view.capture_char_frame())
-                    view.mock_mouse.click(1, 23)
+                    # There is no floating layer to click outside of any more:
+                    # a dialog is a page under the header, and Esc is its way out.
+                    native.feed("\x1b")
                     view.render_frame()
                     self.assertFalse(dialogs.active())
                     calls = []

@@ -24,7 +24,7 @@ from pathlib import Path
 from dataclasses import replace
 from typing import List, Optional
 
-from .. import first_run, hc22000, pipeline
+from .. import first_run, hc22000, pipeline, settings
 from ..console import ensure_utf8_console, start_codepage_guard
 from ..models import CrackResult, Network, RunRequest
 from ..options import CrackOptions
@@ -68,10 +68,68 @@ def configure_cracking(options: CrackOptions) -> None:
     _crack_options = options
 
 
-def open_crack_form(network=None, *, capture: str = "", from_cli: bool = False) -> None:
+def _capture_seconds() -> int:
+    """Configured adapter capture duration in seconds (minimum 10)."""
+    return max(10, int(settings.capture_seconds() or CAPTURE_SECONDS))
+
+
+def load_persisted_options() -> CrackOptions:
+    """Build CrackOptions from settings.json, ignoring missing/broken paths."""
+    from ..options import find_quick_wordlist, find_wordlist
+
+    mode = settings.mode()
+    wordlist = None
+    mask = None
+    if mode == "mask":
+        mask = settings.mask() or None
+    elif mode == "custom":
+        raw = settings.wordlist()
+        if raw and Path(raw).is_file():
+            wordlist = Path(raw)
+    elif mode == "quick":
+        wordlist = find_quick_wordlist()
+    else:
+        wordlist = find_wordlist()
+
+    rules_raw = settings.rules_path()
+    rules = Path(rules_raw) if rules_raw and Path(rules_raw).is_file() else None
+    use_rules = bool(settings.use_rules()) and mode != "mask"
+    if not use_rules:
+        rules = None
+    options = CrackOptions(
+        wordlist=wordlist,
+        rules=rules,
+        mask=mask,
+        runtime=settings.runtime(),
+        use_rules=use_rules,
+        deauth=settings.deauth(),
+    )
+    try:
+        options.validate()
+    except ValueError:
+        return CrackOptions()
+    return options
+
+
+def open_settings(tab: str = "params", network=None, *, capture: str = "", from_cli: bool = False) -> None:
+    """Open Настройки on the requested tab (params | deps | stick | help)."""
     from .forms import open_form
-    open_form(network if network is not None else state.selected_network(),
-              options=_crack_options if from_cli else None, capture=capture)
+
+    target_tab = tab if tab in ("params", "deps", "stick", "help") else "params"
+    state.settings_tab.set(target_tab)
+    state.settings_focus.set("body" if (capture or from_cli) else "tabs")
+    if state.phase.peek() != "crack_form" or from_cli or capture:
+        open_form(network if network is not None else state.selected_network(),
+                  options=_crack_options if from_cli else None, capture=capture)
+    if target_tab == "stick":
+        refresh_stick_ports()
+        probe_board()
+    elif target_tab == "deps":
+        refresh_readiness_here()
+
+
+def open_crack_form(network=None, *, capture: str = "", from_cli: bool = False) -> None:
+    open_settings("params", network, capture=capture, from_cli=from_cli)
 
 
 def _apply_options(readiness: pipeline.Readiness, options: CrackOptions) -> pipeline.Readiness:
@@ -100,12 +158,120 @@ def _readiness(options: CrackOptions | None = None) -> pipeline.Readiness:
     return _apply_options(ready, options) if ready is not None else None
 
 
+def _refresh_npcap_state() -> dict | None:
+    try:
+        from .. import installer
+        info = installer.npcap_state()
+        state.npcap_info.set(info)
+        return info
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _compute_deps_rows(readiness, npcap: dict | None) -> list[tuple[bool, str, str, str, bool]]:
+    """Build dependency wizard rows off the render thread (disk/import probes)."""
+    from .. import bruce, installer
+    from ..options import find_extra_wordlist, find_quick_wordlist, find_rockyou
+
+    def _name(path) -> str:
+        return Path(path).name if path else ""
+
+    try:
+        import scapy  # noqa: F401
+        scapy_ok = True
+    except ImportError:
+        scapy_ok = False
+
+    rows: list[tuple[bool, str, str, str, bool]] = []
+    if readiness is not None:
+        rows.append((bool(readiness.admin), "Права админа",
+                     "да" if readiness.admin else "нет",
+                     "перезапустить от администратора", False))
+        rows.append((readiness.adapter is not None, "Wi-Fi адаптер",
+                     getattr(readiness.adapter, "description", "") if readiness.adapter else "не найден",
+                     "подключите адаптер", False))
+    else:
+        rows.append((False, "Права админа", "проверяется…", "", True))
+        rows.append((False, "Wi-Fi адаптер", "проверяется…", "", True))
+
+    if not isinstance(npcap, dict):
+        rows.append((False, "Npcap (raw 802.11)", "не проверен", "«Проверить снова»", True))
+    elif npcap.get("installed") and npcap.get("dot11"):
+        ver = npcap.get("version") or "установлен"
+        rows.append((True, "Npcap (raw 802.11)", f"{ver} · dot11 OK", "", False))
+    elif npcap.get("installed"):
+        rows.append((False, "Npcap (raw 802.11)", "без raw 802.11",
+                     "нажать «Починить Npcap»", False))
+    else:
+        rows.append((False, "Npcap (raw 802.11)", "не установлен",
+                     "нажать «Починить Npcap»", True))
+
+    if readiness is not None:
+        capture_ok = (readiness.backend is not None and readiness.iface is not None
+                      and not readiness.capture_problem)
+        cap_detail = (_name(getattr(readiness.backend, "exe", None))
+                      if readiness.backend else "нет backend")
+        if readiness.iface:
+            cap_detail += f" · #{getattr(readiness.iface, 'index', '?')}"
+        rows.append((capture_ok, "Захват в эфире",
+                     cap_detail if capture_ok else (readiness.capture_problem or cap_detail),
+                     "нужен адаптер monitor или стик", True))
+
+    hashcat_ok = installer.is_installed(installer.TOOLS["hashcat"])
+    hashcat_label = _name(getattr(readiness, "hashcat", None)) or "установлен"
+    rows.append((hashcat_ok, "hashcat", hashcat_label if hashcat_ok else "не найден",
+                 "«Установить недостающее»", False))
+
+    wpawolf_ok = installer.is_installed(installer.TOOLS["wpawolf"])
+    rows.append((wpawolf_ok, "wpawolf", "wpawolf.exe" if wpawolf_ok else "не найден",
+                 "«Установить недостающее»", False))
+
+    sevenz = installer.find_7z()
+    rows.append((sevenz is not None, "7zr распаковщик",
+                 _name(sevenz) if sevenz else "не найден", "скачается автоматически", True))
+
+    rockyou = find_rockyou()
+    rows.append((rockyou is not None, "Словарь RockYou WPA",
+                 _name(rockyou) if rockyou else "не найден", "«Установить недостающее»", False))
+
+    quick = find_quick_wordlist()
+    rows.append((quick is not None, "Быстрый словарь",
+                 _name(quick) if quick else "не найден", "«Установить недостающее»", True))
+
+    extra = find_extra_wordlist()
+    rows.append((extra is not None, "Доп. словарь",
+                 _name(extra) if extra else "не задан (необяз.)",
+                 "tools/build_extra_wordlist.py", True))
+
+    rows.append((bruce.available(), "pyserial (стик)",
+                 "установлен" if bruce.available() else "не установлен", "uv sync", True))
+
+    rows.append((scapy_ok, "scapy (deauth)",
+                 "установлен" if scapy_ok else "не установлен (необяз.)",
+                 "uv sync --extra deauth", True))
+    return rows
+
+
+def _refresh_cached_checks(readiness=None, npcap: dict | None = None) -> None:
+    try:
+        from .. import flasher
+        state.firmware_path.set(flasher.find_firmware())
+    except Exception:  # noqa: BLE001
+        state.firmware_path.set(None)
+    try:
+        state.deps_rows.set(_compute_deps_rows(readiness, npcap))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def probe_readiness(options: CrackOptions | None = None) -> pipeline.Readiness:
     """Actually re-probe the machine. Blocking, so only for the pipeline loop."""
     options = options or _crack_options
     ready = await asyncio.to_thread(pipeline.check_readiness)
+    npcap = await asyncio.to_thread(_refresh_npcap_state)
     ready = _apply_options(ready, options)
     state.readiness.set(ready)
+    await asyncio.to_thread(_refresh_cached_checks, ready, npcap)
     return ready
 
 
@@ -113,7 +279,9 @@ def probe_readiness_sync(options: CrackOptions | None = None) -> pipeline.Readin
     """Blocking probe for synchronous callers on the pipeline loop."""
     options = options or _crack_options
     ready = _apply_options(pipeline.check_readiness(), options)
+    npcap = _refresh_npcap_state()
     state.readiness.set(ready)
+    _refresh_cached_checks(ready, npcap)
     return ready
 
 
@@ -207,19 +375,169 @@ def _spawn(coro):
 # ---------------------------------------------------------------------------
 
 
+def _merge_networks(primary: list[Network], secondary: list[Network]) -> list[Network]:
+    """Merge PC and stick network scans by normalized BSSID, keeping primary."""
+    merged: dict[str, Network] = {}
+    for net in primary:
+        key = _bssid_key(net.bssid) or f"ssid:{net.ssid.casefold()}"
+        merged[key] = net
+    for net in secondary:
+        key = _bssid_key(net.bssid) or f"ssid:{net.ssid.casefold()}"
+        if key not in merged:
+            merged[key] = net
+    return sorted(merged.values(), key=lambda n: (-n.signal, n.label.casefold(), n.bssid))
+
+
+async def _scan_via_board() -> list[Network]:
+    global _board_busy
+    from .. import bruce
+
+    if _board_busy:
+        raise bruce.BoardError("Плата сейчас занята другой операцией.")
+    _board_busy = True
+    board = None
+    try:
+        board = await asyncio.to_thread(_open_board_blocking)
+        if board is None:
+            raise bruce.BoardError(_board_open_reason())
+        caps = state.board_caps.peek()
+        if caps is None:
+            caps = await asyncio.to_thread(board.probe_capabilities)
+            state.board_caps.set(caps)
+        if caps.is_stock_bruce:
+            raise bruce.BoardCommandError(
+                "На стике обычный Bruce без API WiFi Toolkit. Прошейте его в Настройки → Стик."
+            )
+        if not caps.supports("scan"):
+            raise bruce.BoardCommandError(
+                "Прошивка стика не поддерживает wtscan — обновите её в Настройки → Стик."
+            )
+        return await asyncio.to_thread(board.scan_networks)
+    finally:
+        if board is not None:
+            await asyncio.to_thread(_release_board, board)
+        _board_busy = False
+
+
+LIVE_CLIENTS_DWELL_MS = 3500
+_clients_cancel = False
+
+
+def cancel_live_clients() -> None:
+    """Cooperatively stop the background per-channel client sniff loop."""
+    global _clients_cancel
+    _clients_cancel = True
+
+
+async def _scan_live_clients(nets: list[Network]) -> None:
+    """Sniff active clients per 2.4 GHz channel using the stick (strongest first)."""
+    global _board_busy, _clients_cancel
+    from .. import bruce
+
+    if _board_busy:
+        return
+    caps = state.board_caps.peek()
+    if caps is None or not caps.supports("clients"):
+        return
+    channel_signal: dict[int, int] = {}
+    for net in nets:
+        ch = int(net.channel or 0)
+        if 1 <= ch <= 13:
+            channel_signal[ch] = max(channel_signal.get(ch, -1), int(net.signal or 0))
+    channels = [ch for ch, _ in sorted(channel_signal.items(), key=lambda kv: (-kv[1], kv[0]))]
+    if not channels:
+        return
+    _clients_cancel = False
+    _board_busy = True
+    state.live_clients_scanning.set(f"0/{len(channels)}")
+    start_ticking()
+    board = None
+    try:
+        board = await asyncio.to_thread(_open_board_blocking)
+        if board is None:
+            return
+        counts: dict[str, int] = dict(state.live_clients.peek())
+        for idx, ch in enumerate(channels, 1):
+            if _clients_cancel:
+                break
+            state.live_clients_scanning.set(f"{idx}/{len(channels)}")
+            found = await asyncio.to_thread(board.scan_clients, [ch], dwell_ms=LIVE_CLIENTS_DWELL_MS)
+            for bssid_key, value in found.items():
+                counts[bssid_key] = max(counts.get(bssid_key, 0), value)
+            for net in nets:
+                key = _bssid_key(net.bssid)
+                if key and int(net.channel or 0) == ch:
+                    counts[key] = found.get(key, counts.get(key, 0))
+            state.live_clients.set(dict(counts))
+    except bruce.BoardError as exc:
+        state.push_log(f"[стик] подсчёт клиентов не удался: {exc}")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        state.push_log(f"[стик] ошибка подсчёта клиентов: {exc}")
+    finally:
+        if board is not None:
+            await asyncio.to_thread(_release_board, board)
+        _board_busy = False
+        state.live_clients_scanning.set(False)
+
+
+def _schedule_live_clients(nets: list[Network]) -> None:
+    caps = state.board_caps.peek()
+    if nets and not _board_busy and caps is not None and caps.supports("clients"):
+        _spawn(_scan_live_clients(list(nets)))
+
+
 async def start_scan() -> None:
-    """Scan for networks and update the scan signals."""
+    """Scan for networks using PC adapter, M5StickC modem, or both."""
+    from .. import bruce
+
     state.scanning.set(True)
     state.scan_error.set("")
+    start_ticking()
+    source = settings.scan_source()
     try:
-        nets = await pipeline.scan_networks(state.push_log)
-        state.replace_networks(nets)
-        # What the saved captures know about who is on each network. Parsing
-        # them belongs here rather than in the redraw: the first pass over a
-        # folder of captures is real work, and the render thread is the one
-        # place a user would see it as a freeze.
-        await asyncio.to_thread(state.refresh_station_counts)
-    except pipeline.PipelineError as exc:
+        if source == "stick":
+            nets = await _scan_via_board()
+            state.replace_networks(nets)
+            _schedule_live_clients(nets)
+            return
+
+        pc_nets: list[Network] = []
+        pc_error = ""
+        try:
+            pc_nets = await pipeline.scan_networks(state.push_log)
+        except pipeline.PipelineError as exc:
+            pc_error = str(exc)
+        except Exception as exc:  # noqa: BLE001
+            pc_error = f"непредвиденная ошибка сканирования: {exc}"
+
+        if source == "auto":
+            caps = state.board_caps.peek()
+            stick_ready = caps is not None and caps.supports("scan")
+            if not stick_ready and pc_error:
+                stick_ready = board_is_plugged() or bool(await asyncio.to_thread(bruce.find_boards))
+            if stick_ready and not _board_busy:
+                try:
+                    stick_nets = await _scan_via_board()
+                    combined = _merge_networks(pc_nets, stick_nets)
+                    state.replace_networks(combined)
+                    if pc_error and combined:
+                        state.scan_notice.set(f"Сканирование через стик (ПК: {pc_error.splitlines()[0]})")
+                    _schedule_live_clients(combined)
+                    return
+                except bruce.BoardError as exc:
+                    if pc_error:
+                        state.scan_error.set(f"{pc_error}\nСтик: {exc}")
+                        return
+                    state.push_log(f"[стик] сканирование не удалось: {exc}")
+
+        if pc_error and not pc_nets:
+            state.scan_error.set(pc_error)
+            return
+        state.replace_networks(pc_nets)
+        _schedule_live_clients(pc_nets)
+    except bruce.BoardError as exc:
         state.scan_error.set(str(exc))
     except asyncio.CancelledError:
         raise
@@ -269,7 +587,7 @@ _last_codepage_note = ""
 
 
 def start_ticking() -> None:
-    """Animate the active run using one removable callback on its renderer."""
+    """Animate active runs, network scans, and live client counting."""
     global _tick_callback, _tick_renderer
     if _tick_callback is not None:
         return
@@ -282,22 +600,15 @@ def start_ticking() -> None:
     def on_frame(delta: float) -> None:
         nonlocal last_tick
         global _last_codepage_note
-        # Removing a callback is optional on small test renderers. An obsolete
-        # closure must also be inert if that renderer retains it.
-        if _tick_callback is not on_frame or state.phase.peek() != "crack":
+        if _tick_callback is not on_frame:
             return
-        # Keep UTF-8 rather than set it once at startup. ``main`` puts the
-        # console on 65001 before the first frame, but this app is run next to a
-        # monitor-mode helper that attaches to the same console and can put the
-        # page back to the OEM one at any moment. From then on this program's
-        # writes are decoded by the wrong table.
-        #
-        # It looks like a text bug rather than a terminal one, which is why it
-        # survives so long: a TUI rewrites only what changed, so the header and
-        # the log keep the glyphs they were drawn with while everything rewritten
-        # after the reset -- this line, the status, the action list -- comes out
-        # as ``РѕРёСЂСµСЂР>РµРѕ``. Half a screen in the right alphabet and half in
-        # the wrong one is not something a string in the source explains.
+        cracking = state.phase.peek() == "crack"
+        busy = (cracking or state.scanning.peek()
+                or bool(state.live_clients_scanning.peek())
+                or state.finder_scanning.peek())
+        if not busy:
+            stop_ticking()
+            return
         note = ensure_utf8_console()
         if note and note != _last_codepage_note:
             _last_codepage_note = note
@@ -306,7 +617,8 @@ def start_ticking() -> None:
         tick = int(elapsed * SPIN_HZ)
         if tick != last_tick:
             last_tick = tick
-            state.elapsed.set(elapsed)
+            if cracking:
+                state.elapsed.set(elapsed)
             state.tick.set(tick)
 
     _tick_callback = on_frame
@@ -416,48 +728,101 @@ def _release_board(board) -> None:
         pass
 
 
+def refresh_stick_ports() -> None:
+    """Enumerate COM ports and firmware path off the render thread."""
+    from .. import bruce, flasher
+
+    if not bruce.available():
+        state.stick_ports.set([])
+        return
+
+    async def _list() -> None:
+        try:
+            ports = await asyncio.to_thread(bruce.all_ports)
+        except Exception:  # noqa: BLE001
+            ports = []
+        state.stick_ports.set(ports)
+        try:
+            state.firmware_path.set(await asyncio.to_thread(flasher.find_firmware))
+        except Exception:  # noqa: BLE001
+            state.firmware_path.set(None)
+
+    _spawn(_list())
+
+
 async def _probe_board() -> None:
-    from .. import bruce
+    from .. import bruce, flasher, spectrum
 
     if _board_busy:
         # Leave the last known state alone: whatever it says is still truer
         # than "not found" from a board that is simply mid-capture.
         return
+    try:
+        state.firmware_path.set(await asyncio.to_thread(flasher.find_firmware))
+    except Exception:  # noqa: BLE001
+        state.firmware_path.set(None)
     if not bruce.available():
         state.board.set(False)
+        state.board_caps.set(None)
+        state.nrf24_present.set(False)
+        state.spectrum_levels.set([])
+        state.spectrum_busiest.set(0)
+        state.stick_ports.set([])
         return
+    try:
+        ports = await asyncio.to_thread(bruce.all_ports)
+        state.stick_ports.set(ports)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         board = await asyncio.to_thread(_open_board_blocking)
     except Exception:  # noqa: BLE001 - a probe must never take the screen down
         state.board.set(False)
+        state.board_caps.set(None)
+        state.nrf24_present.set(False)
+        state.spectrum_levels.set([])
+        state.spectrum_busiest.set(0)
         return
     try:
         if board is None:
             state.board.set(False)
+            state.board_caps.set(None)
+            state.nrf24_present.set(False)
+            state.spectrum_levels.set([])
+            state.spectrum_busiest.set(0)
             return
         label = f"{board.info.port} {board.info.label or board.info.description}".strip()
+        caps = None
+        try:
+            caps = await asyncio.to_thread(board.probe_capabilities)
+            state.board_caps.set(caps)
+        except Exception:  # noqa: BLE001
+            state.board_caps.set(None)
         state.board.set(label or True)
+        if caps is not None and caps.supports("spectrum"):
+            try:
+                client = spectrum.SpectrumClient(board)
+                res = await asyncio.to_thread(client.scan, 2)
+                state.nrf24_present.set(True)
+                state.spectrum_levels.set(list(res.levels))
+                state.spectrum_busiest.set(res.busiest)
+            except Exception:  # noqa: BLE001 - missing nRF24 is normal
+                state.nrf24_present.set(False)
+                state.spectrum_levels.set([])
+                state.spectrum_busiest.set(0)
+        else:
+            state.nrf24_present.set(False)
+            state.spectrum_levels.set([])
+            state.spectrum_busiest.set(0)
     finally:
         await asyncio.to_thread(_release_board, board)
 
 
 def board_is_plugged() -> bool:
-    """True when a board is attached, even if it is busy and cannot answer.
-
-    Detection opens the port, and a board mid-capture keeps the serial line for
-    itself, so a plain probe fails exactly while the capture action is the thing
-    someone wants. Treating "did not answer" as "not present" made the action
-    disappear from the screen at the only moment it was needed.
-    """
-    from .. import bruce
-
-    if not bruce.available():
-        return False
-    try:
-        ports = list(bruce.find_boards())
-    except Exception:  # noqa: BLE001 - presence must never take the screen down
-        return False
-    return bool(ports)
+    """Fast, non-blocking check from cached signals (safe on the render thread)."""
+    if isinstance(state.board.peek(), str) and state.board.peek():
+        return True
+    return any(getattr(info, "known", False) for info in state.stick_ports.peek())
 
 
 def board_label() -> str:
@@ -481,22 +846,16 @@ BOARD_LISTEN_SECONDS = 300
 
 
 def _listen_seconds() -> float:
-    """The wait, overridable without editing the source.
-
-    Three minutes is a guess about how long a phone takes to notice it was
-    dropped, and that guess is wrong in both directions: a device in deep sleep
-    needs longer, a user who has just toggled Wi-Fi needs none of it. So the
-    number is settled at run time by ``WIFI_TOOL_LISTEN_SECONDS`` when that is
-    set, which is the difference between adjusting it and recompiling.
-    """
+    """Board handshake wait: env override -> settings.json -> default."""
     raw = os.environ.get("WIFI_TOOL_LISTEN_SECONDS", "").strip()
-    if not raw:
-        return float(BOARD_LISTEN_SECONDS)
-    try:
-        seconds = float(raw)
-    except ValueError:
-        return float(BOARD_LISTEN_SECONDS)
-    return seconds if seconds >= 10 else float(BOARD_LISTEN_SECONDS)
+    if raw:
+        try:
+            seconds = float(raw)
+            if seconds >= 10:
+                return seconds
+        except ValueError:
+            pass
+    return float(max(10, int(settings.board_listen_seconds() or BOARD_LISTEN_SECONDS)))
 
 
 def start_board_capture(network: Network | None = None) -> None:
@@ -518,6 +877,7 @@ def start_board_capture(network: Network | None = None) -> None:
     """
     if state.phase.peek() == "crack":
         return
+    cancel_live_clients()
     _prepare_board_view(network)
     _spawn(_board_capture_run())
 
@@ -561,7 +921,7 @@ def _prepare_board_view(network: Network | None = None) -> None:
     state.begin_run_stages(["board"])
     state.advance_run_stage("board")
     state.current_activity.set("Подключение к плате")
-    navigation.push("crack")
+    navigation.replace("crack")
     start_ticking()
 
 
@@ -983,7 +1343,7 @@ async def _install(keys: Optional[List[str]]) -> None:
         state.install_state.set("idle")
         raise
     except Exception as exc:
-        state.form_error.set(f"Не удалось установить компоненты: {exc}. Повторите установку через F1.")
+        state.form_error.set(f"Не удалось установить компоненты: {exc}. Повторите установку в Настройки → Зависимости.")
         on_log(state.form_error.peek())
         state.install_progress.set("")
         state.install_state.set("idle")
@@ -992,7 +1352,7 @@ async def _install(keys: Optional[List[str]]) -> None:
     failed = {k: v for k, v in results.items() if v != "ok"}
     if failed:
         state.form_error.set("Не установлены компоненты: " + ", ".join(failed) +
-                             ". F1 → Компоненты: подробности; затем повторите установку.")
+                             ". Подробности в Настройки → Зависимости.")
     else:
         state.form_error.set("")
     readiness = await refresh_readiness()
@@ -1009,6 +1369,333 @@ async def _install(keys: Optional[List[str]]) -> None:
     # this live while a result is also on it (see result.py's lines_of)
     # switches back to that result's own frozen log the instant this flips,
     # and that must not happen before the user has seen how it ended.
+    state.install_progress.set("")
+    state.install_state.set("idle")
+
+
+def flash_board_firmware(port: str | None = None) -> None:
+    """Safely flash app-only WiFi Toolkit firmware (0x10000) to the stick."""
+    from .. import bruce
+
+    if state.install_state.peek() != "idle" or _board_busy:
+        return
+    cancel_live_clients()
+    target_port = (port or "").strip() or settings.board_port()
+    if not target_port:
+        label = state.board.peek()
+        if isinstance(label, str) and label.split():
+            target_port = label.split()[0]
+    if not target_port:
+        found = bruce.find_boards()
+        target_port = found[0].port if found else ""
+    if not target_port:
+        state.form_error.set("Не найден COM-порт стика. Подключите M5StickC и выберите порт.")
+        return
+    _spawn(_flash_board_task(target_port))
+
+
+async def _flash_board_task(port: str) -> None:
+    global _board_busy
+    from .. import flasher
+
+    _board_busy = True
+    state.install_state.set("working")
+    state.install_progress.set(f"Подготовка прошивки для {port}…")
+    state.log.set([])
+    state.log_scroll.set(0)
+    state.form_error.set("")
+
+    def on_progress(pct: int) -> None:
+        state.install_progress.set(f"Прошивка {port}: {pct}%")
+
+    try:
+        outcome = await asyncio.to_thread(
+            flasher.flash_app, port, on_log=state.push_log, on_progress=on_progress
+        )
+        state.push_log(outcome.message)
+        if outcome.ok:
+            state.install_progress.set("Перезагрузка стика…")
+            await asyncio.sleep(2.5)
+            state.form_error.set("")
+        else:
+            state.form_error.set(outcome.message)
+    except asyncio.CancelledError:
+        state.install_progress.set("")
+        state.install_state.set("idle")
+        _board_busy = False
+        raise
+    except Exception as exc:  # noqa: BLE001
+        state.form_error.set(f"Ошибка прошивки: {exc}")
+        state.push_log(state.form_error.peek())
+    finally:
+        _board_busy = False
+    await _probe_board()
+    state.install_progress.set("")
+    state.install_state.set("idle")
+
+
+def start_board_deauth(network: Network | None = None, seconds: int = 10) -> None:
+    """Run targeted AP deauth via the stick's ``wtdeauthap`` command."""
+    if state.phase.peek() == "crack":
+        return
+    cancel_live_clients()
+    target = network or state.audit_network.peek() or state.selected_network()
+    if target is None:
+        return
+    state.cracking_network.set(target)
+    _set_run_context("board", f"Deauth · {target.label}")
+    state.cancelled.set(False)
+    state.progress.set(0.0)
+    state.stage.set("")
+    state.status.set(f"Отправка deauth на {target.bssid} (канал {target.channel}, {seconds} с)")
+    state.log.set([])
+    state.log_scroll.set(0)
+    state.begin_run_stages(["board"])
+    state.advance_run_stage("board")
+    state.current_activity.set("Deauth с платы")
+    navigation.replace("crack")
+    start_ticking()
+    _spawn(_board_deauth_task(target, seconds))
+
+
+def start_wep_board_attack(network: Network | None = None) -> None:
+    """Capture WEP DATA packets on the stick and crack via PTW / dictionary."""
+    if state.phase.peek() == "crack":
+        return
+    cancel_live_clients()
+    target = network or state.audit_network.peek() or state.selected_network()
+    if target is None:
+        return
+    state.cracking_network.set(target)
+    _set_run_context("board", f"WEP · {target.label}")
+    state.cancelled.set(False)
+    state.progress.set(0.0)
+    state.progress_known.set(False)
+    state.stage.set("")
+    state.status.set(f"Захват WEP-пакетов для {target.bssid} (канал {target.channel})")
+    state.log.set([])
+    state.log_scroll.set(0)
+    state.begin_run_stages(["capture", "crack"])
+    state.advance_run_stage("capture")
+    navigation.replace("crack")
+    start_ticking()
+    _spawn(_wep_board_run(target))
+
+
+async def _wep_board_run(target: Network) -> None:
+    global _board_busy
+    from datetime import datetime
+    from .. import bruce, wep
+    from ..options import ensure_captures_dir
+
+    started = time.monotonic()
+    secs = max(15, min(300, int(settings.board_listen_seconds())))
+    packets: list = []
+    pcap_path: Path | None = None
+    try:
+        while _board_busy:
+            if state.cancelled.peek():
+                raise bruce.BoardError("Захват WEP отменён.")
+            await asyncio.sleep(0.1)
+        _board_busy = True
+        board = await asyncio.to_thread(_open_board_blocking)
+        if board is None:
+            raise bruce.BoardError(_board_open_reason())
+        try:
+            state.current_activity.set(f"WEP-захват · {target.label} (Esc — к подбору)")
+            state.board_deadline.set(time.monotonic() + secs)
+
+            def on_pkt(_pkt) -> None:
+                n = len(packets) + 1
+                state.capture_found.set(f"WEP IV: {n}")
+
+            def on_out(line: str) -> None:
+                state.push_log(line)
+
+            packets = await asyncio.to_thread(
+                board.capture_wep,
+                target.bssid,
+                int(target.channel),
+                secs,
+                on_packet=on_pkt,
+                on_output=on_out,
+                stop_check=state.cancelled.peek,
+            )
+        finally:
+            await asyncio.to_thread(_release_board, board)
+            _board_busy = False
+            state.board_deadline.set(None)
+
+        if packets:
+            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+            bssid_clean = _bssid_key(target.bssid).upper() or "WEP"
+            pcap_path = ensure_captures_dir() / f"WEP_{bssid_clean}_{ts}.pcap"
+            await asyncio.to_thread(wep.write_wep_pcap, pcap_path, packets)
+            state.push_log(f"Сохранено WEP-пакетов: {len(packets)} → {pcap_path.name}")
+
+        # Early Esc during capture proceeds to cracking if packets were collected.
+        state.cancelled.set(False)
+        state.run_source.set("file")
+        state.advance_run_stage("crack")
+        state.current_activity.set("Подбор WEP-ключа…")
+        state.status.set(f"Анализ {len(packets)} WEP-пакетов (PTW / словарь)…")
+        result = await asyncio.to_thread(
+            wep.crack_wep,
+            packets,
+            ssid=target.ssid,
+            bssid=target.bssid,
+            pcap_path=pcap_path,
+            runtime=float(settings.runtime()),
+            on_log=state.push_log,
+            on_progress=lambda pct: (state.progress_known.set(True), state.progress.set(pct)),
+            cancel_check=state.cancelled.peek,
+        )
+        req = RunRequest("board", _crack_options,
+                         capture_path=str(pcap_path) if pcap_path else "",
+                         capture_seconds=secs)
+        result.elapsed = time.monotonic() - started
+        result.log = list(state.log.peek())
+        _show_completed_result(result, req)
+    except bruce.BoardError as exc:
+        _show_completed_result(
+            CrackResult(network=target, success=False, method="wep",
+                        elapsed=time.monotonic() - started, error=str(exc),
+                        log=list(state.log.peek())),
+            RunRequest("board", _crack_options, capture_seconds=secs),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _show_completed_result(
+            CrackResult(network=target, success=False, method="wep",
+                        elapsed=time.monotonic() - started, error=f"Ошибка WEP: {exc}",
+                        log=list(state.log.peek())),
+            RunRequest("board", _crack_options, capture_seconds=secs),
+        )
+    finally:
+        stop_ticking()
+
+
+def start_wep_file_attack(path: Path, network: Network | None = None) -> None:
+    """Crack WEP packets extracted from an existing .pcap/.pcapng file."""
+    cancel_live_clients()
+    target = network or state.audit_network.peek() or Network(ssid=path.name, bssid="", auth="WEP", protection="WEP")
+    state.cracking_network.set(target)
+    _set_run_context("file", path.name)
+    state.cancelled.set(False)
+    state.progress.set(0.0)
+    state.progress_known.set(False)
+    state.log.set([])
+    state.log_scroll.set(0)
+    state.begin_run_stages(["convert", "crack"])
+    state.advance_run_stage("convert")
+    navigation.replace("crack")
+    start_ticking()
+    _spawn(_wep_file_run(path, target))
+
+
+async def _wep_file_run(path: Path, target: Network) -> None:
+    from .. import wep
+
+    started = time.monotonic()
+    try:
+        state.current_activity.set(f"Чтение WEP из {path.name}…")
+        packets = await asyncio.to_thread(wep.extract_wep_packets, path, bssid=target.bssid)
+        if not packets and target.bssid:
+            packets = await asyncio.to_thread(wep.extract_wep_packets, path)
+        state.advance_run_stage("crack")
+        state.current_activity.set("Подбор WEP-ключа…")
+        result = await asyncio.to_thread(
+            wep.crack_wep,
+            packets,
+            ssid=target.ssid,
+            bssid=target.bssid or (packets[0].bssid if packets else ""),
+            pcap_path=path,
+            runtime=float(settings.runtime()),
+            on_log=state.push_log,
+            on_progress=lambda pct: (state.progress_known.set(True), state.progress.set(pct)),
+            cancel_check=state.cancelled.peek,
+        )
+        result.elapsed = time.monotonic() - started
+        result.log = list(state.log.peek())
+        _show_completed_result(result, RunRequest("file", _crack_options, capture_path=str(path.resolve())))
+    except Exception as exc:  # noqa: BLE001
+        _show_completed_result(
+            CrackResult(network=target, success=False, method="wep",
+                        elapsed=time.monotonic() - started, error=f"Ошибка WEP: {exc}",
+                        log=list(state.log.peek())),
+            RunRequest("file", _crack_options, capture_path=str(path.resolve())),
+        )
+    finally:
+        stop_ticking()
+
+
+async def _board_deauth_task(target: Network, seconds: int) -> None:
+    global _board_busy
+    from .. import bruce
+
+    _board_busy = True
+    board = None
+    started = time.monotonic()
+    try:
+        board = await asyncio.to_thread(_open_board_blocking)
+        if board is None:
+            _board_failure("Плата недоступна: " + _board_open_reason())
+            return
+        state.push_log(f"[плата] deauth {target.label} ({target.bssid}, канал {target.channel}, {seconds} с)")
+        frames, elapsed_s = await asyncio.to_thread(board.deauth_ap, target.bssid, target.channel, seconds)
+        state.push_log(f"[плата] отправлено кадров: {frames} за {elapsed_s} с")
+        _show_completed_result(
+            CrackResult(
+                network=target,
+                success=True,
+                method="захват",
+                elapsed=time.monotonic() - started,
+                summary=f"Deauth завершён: {frames} кадров за {elapsed_s} с (канал {target.channel}).",
+            ),
+            RunRequest("board", _crack_options, capture_seconds=seconds),
+        )
+    except bruce.BoardError as exc:
+        _board_failure(str(exc))
+    except Exception as exc:  # noqa: BLE001
+        _board_failure(f"Ошибка deauth с платы: {exc}")
+    finally:
+        if board is not None:
+            await asyncio.to_thread(_release_board, board)
+        _board_busy = False
+
+
+def install_npcap_wizard() -> None:
+    """Download, verify and launch the official Npcap installer from Настройки."""
+    if state.install_state.peek() != "idle":
+        return
+    _spawn(_install_npcap())
+
+
+async def _install_npcap() -> None:
+    from .. import installer
+
+    state.install_state.set("working")
+    state.install_progress.set("Npcap: подготовка установщика…")
+    try:
+        outcome = await asyncio.to_thread(installer.install_npcap, on_log=state.push_log)
+        status = outcome.get("status", "failed")
+        message = outcome.get("message", "")
+        if status in ("installed", "already"):
+            state.form_error.set("")
+            state.push_log(f"Npcap: {message}")
+        elif status == "reboot":
+            state.form_error.set("Npcap установлен — требуется перезагрузка Windows.")
+            state.push_log(state.form_error.peek())
+        else:
+            state.form_error.set(f"Npcap: {message.splitlines()[0] if message else status}")
+            state.push_log(state.form_error.peek())
+    except asyncio.CancelledError:
+        state.install_progress.set("")
+        state.install_state.set("idle")
+        raise
+    except Exception as exc:  # noqa: BLE001
+        state.form_error.set(f"Npcap: ошибка установки — {exc}")
+        state.push_log(state.form_error.peek())
+    await refresh_readiness()
     state.install_progress.set("")
     state.install_state.set("idle")
 
@@ -1044,7 +1731,7 @@ async def bootstrap(*, scan: bool = True) -> None:
     # On a machine whose own adapter cannot capture, whether a board is plugged
     # in decides what the run can even attempt, and that is worth knowing on the
     # scan screen rather than after selecting a network.
-    probe_board()  # spawns its own task; do not await it here
+    await _probe_board()
     if readiness.hashcat is None or readiness.wordlist is None:
         download_tools()  # spawns its own task; do not await it here
     if scan:
@@ -1052,23 +1739,20 @@ async def bootstrap(*, scan: bool = True) -> None:
 
 
 def boot(welcome: bool | None = None, scenario: str | None = None) -> asyncio.Future:
-    """Start the app -- on the welcome screen the first time, on the list after.
+    """Start the app on the network list.
 
-    ``welcome`` is the command line's override (``--no-welcome``); left as None
-    it asks :func:`wifi_tool.first_run.is_first_run`, which reads one file and
-    touches nothing else. ``scenario`` answers the welcome question from the
-    command line instead: the choice is stored and acted on, so ``--scenario
-    file`` behaves exactly as if the user had picked that row and pressed Enter.
+    There is no separate welcome screen any more: the three screens are the
+    whole app, and the settings screen is the wizard. ``welcome`` is kept for
+    callers that still pass it; it changes nothing.
     """
     if scenario:
         first_run.remember(scenario)
-        welcome = False
-    first = first_run.is_first_run() if welcome is None else bool(welcome)
-    navigation.home("start" if first else "scan")
-    future = _spawn(bootstrap(scan=not first))
-    if scenario and not first:
-        # bootstrap(scan=True) already requested a scan; do not trigger a
-        # second one here (see start_scenario's rescan flag).
+    state.finder_sound.set(settings.finder_sound())
+    if _crack_options == CrackOptions():
+        configure_cracking(load_persisted_options())
+    navigation.home("scan")
+    future = _spawn(bootstrap())
+    if scenario:
         start_scenario(scenario, rescan=False)
     return future
 
@@ -1078,32 +1762,24 @@ def boot(welcome: bool | None = None, scenario: str | None = None) -> asyncio.Fu
 # ---------------------------------------------------------------------------
 
 
-def open_start() -> None:
-    """Back to the welcome screen, for someone who picked the wrong thing."""
-    navigation.push("start")
-
-
 def start_scenario(scenario: str, *, rescan: bool = True) -> None:
     """Send the user to the screen that runs the scenario they chose.
 
-    The choice is remembered before anything else happens: someone interrupted
-    here -- a crash, a closed lid -- must not be asked the same question again
-    on the next launch.
+    The three scenarios live inside the three screens now: a network is on
+    Главная, a capture file is picked from Настройки, and the saved Windows
+    keys are read per network on the network screen.
     """
     if scenario not in first_run.SCENARIOS:
         scenario = "network"
     first_run.remember(scenario)
     if scenario == "file":
-        # The picker *is* this scenario: there is nothing to ask before it, and
-        # choosing a file starts the run on the spot. The welcome screen stays
-        # underneath it, so Esc from an empty folder is a retreat rather than a
-        # dead end.
+        go_to_setup()
         pick_capture_file()
         return
     if scenario == "saved":
         go_to_saved()
         return
-    navigation.home()
+    navigation.home("scan")
     if rescan and not state.networks.peek():
         request_rescan()
     state.scan_notice.set("Выбрана проверка сети: откройте нужную сеть и нажмите Enter.")
@@ -1160,6 +1836,34 @@ def go_to_setup() -> None:
 def continue_to_scan() -> None:
     """Back to the network list, keeping the parameters that were filled in."""
     navigation.home()
+
+
+def open_page(page: str) -> None:
+    """Switch to one of the three top-level screens from the tab row.
+
+    Each tab is the entry point of a page, not a new stack: home goes to the
+    list, network opens the selected network's report, settings opens the
+    parameters. A blocking flow (a running capture, a file dialog) keeps the
+    keys to itself -- leaving it through a tab would abandon an operation that
+    is still running.
+    """
+    from . import forms
+
+    if state.phase.peek() in navigation.BLOCKING:
+        state.scan_notice.set("Идёт шаг, который нужно закончить: Esc или Enter.")
+        return
+    if page == "home":
+        go_to_scan()
+    elif page == "network":
+        net = state.audit_network.peek() or state.selected_network()
+        if net is None:
+            state.scan_notice.set("Сначала выберите сеть в списке.")
+            go_to_scan()
+            return
+        if state.phase.peek() != "audit" or state.audit_network.peek() is not net:
+            open_audit(net)
+    elif page == "settings":
+        open_settings("params", state.audit_network.peek() or state.selected_network())
 
 
 def request_rescan() -> None:
@@ -1315,7 +2019,7 @@ def _on_capture(seconds_left: int, size: int) -> None:
 
 async def run_attack(net: Network, *, request: RunRequest | None = None) -> None:
     """Run the full pipeline for ``net`` and land on the result screen."""
-    request = request or RunRequest("manual", _crack_options, capture_seconds=CAPTURE_SECONDS)
+    request = request or RunRequest("manual", _crack_options, capture_seconds=_capture_seconds())
     state.capture_total.set(request.capture_seconds)
     options = request.options
     begin_run("capture", "convert", "crack")
@@ -1356,7 +2060,7 @@ async def run_auto_attack(net: Network, *, request: RunRequest | None = None) ->
     the order most likely to succeed, and an exhausted ladder is a result, not
     an error.
     """
-    request = request or RunRequest("auto", _crack_options, capture_seconds=CAPTURE_SECONDS,
+    request = request or RunRequest("auto", _crack_options, capture_seconds=_capture_seconds(),
                                     total_runtime=_auto_budget(_crack_options))
     state.capture_total.set(request.capture_seconds)
     begin_run(*_run_stages())
@@ -1436,7 +2140,7 @@ def _show_completed_result(result: CrackResult, request: RunRequest | None = Non
 def start_attack(net: Network, *, request: RunRequest | None = None) -> None:
     """Select ``net`` and start the pipeline."""
     _select(net)
-    request = request or RunRequest("manual", _crack_options, capture_seconds=CAPTURE_SECONDS)
+    request = request or RunRequest("manual", _crack_options, capture_seconds=_capture_seconds())
     # Published on the keypress for the same reason as the automatic run above.
     begin_run("capture", "convert", "crack")
     start_ticking()
@@ -1446,7 +2150,7 @@ def start_attack(net: Network, *, request: RunRequest | None = None) -> None:
 def start_auto_attack(net: Network, *, request: RunRequest | None = None) -> None:
     """Select ``net`` and run the automatic ladder over it."""
     _select(net)
-    request = request or RunRequest("auto", _crack_options, capture_seconds=CAPTURE_SECONDS,
+    request = request or RunRequest("auto", _crack_options, capture_seconds=_capture_seconds(),
                                     total_runtime=_auto_budget(_crack_options))
     # The plan is published here, on the keypress, not inside the coroutine it
     # spawns. Navigation to the run screen happens synchronously above, so with
@@ -1498,7 +2202,7 @@ def begin_capture_for(net: Network, *, request: RunRequest | None = None) -> Non
     running screen rather than being swallowed.
     """
     _select(net)
-    request = request or RunRequest("capture", _crack_options, capture_seconds=CAPTURE_SECONDS)
+    request = request or RunRequest("capture", _crack_options, capture_seconds=_capture_seconds())
     begin_run("capture", "convert")
     start_ticking()
     _spawn(run_capture_only(net, request=request))
@@ -1511,7 +2215,7 @@ async def run_capture_only(net: Network, *, request: RunRequest | None = None) -
     result too -- and the one that explains itself with a count of EAPOL/PMKID is
     far more use than an error the user has to interpret.
     """
-    request = request or RunRequest("capture", _crack_options, capture_seconds=CAPTURE_SECONDS)
+    request = request or RunRequest("capture", _crack_options, capture_seconds=_capture_seconds())
     state.capture_total.set(request.capture_seconds)
     try:
         readiness = await probe_readiness(request.options)
@@ -1566,7 +2270,7 @@ def start_verify_capture(net: Network, password: str) -> None:
 
 
 async def run_verify_capture(net: Network, password: str, *, request: RunRequest | None = None) -> None:
-    request = request or RunRequest("verify", _crack_options, capture_seconds=CAPTURE_SECONDS)
+    request = request or RunRequest("verify", _crack_options, capture_seconds=_capture_seconds())
     state.capture_total.set(request.capture_seconds)
     try:
         readiness = await probe_readiness(request.options)
@@ -1655,7 +2359,7 @@ def _capture_blocker(readiness) -> str:
         return "Компьютер ещё проверяется. Подождите пару секунд."
     if readiness.capture_problem:
         return (f"{plain.capture_fact(readiness).todo} "
-                "Или откройте готовый файл: F1 → «Файл захвата».")
+                "Или откройте готовый файл через «Подбор по файлу» на экране Сеть.")
     for fact in plain.blocking(readiness, "network"):
         if fact.todo:
             return fact.todo
@@ -1677,16 +2381,21 @@ def _run_stages() -> tuple[str, ...]:
 
 
 def go_to_saved() -> None:
-    """Switch to the saved-networks screen and load its profiles."""
+    """Saved Windows keys are no longer a screen of their own.
+
+    They are read per network on the network screen, where the decision to use
+    one is made. Landing on the list and saying so is better than a dead menu
+    row that would open the old separate list.
+    """
     from .. import profiles as profiles_mod
 
     if not profiles_mod.HISTORY_ENABLED:
         state.push_log("Просмотр истории подключений отключён — сети берутся "
                        "только своим хендшейком.")
         return
-    navigation.push("saved")
-    state.saved_loading.set(True)
-    refresh_saved()
+    navigation.home("scan")
+    state.push_log("Ключи Windows: откройте сеть в списке — сохранённый ключ "
+                   "проверяется на экране сети.")
 
 
 def back_from_saved() -> None:
@@ -1709,8 +2418,9 @@ _finder_stop = threading.Event()
 
 
 def open_finder() -> None:
-    """Open the sound finder for the network selected on the scan screen."""
-    network = state.selected_network()
+    """Open the sound finder for the active/selected network."""
+    cancel_live_clients()
+    network = state.audit_network.peek() or state.selected_network()
     channel = getattr(network, "channel", 0) or 0
     if channel <= 0:
         state.finder_status.set("Сначала выбери сеть: нужен её канал")
@@ -1724,7 +2434,7 @@ def open_finder() -> None:
     state.finder_running.set(False)
     state.finder_scanning.set(False)
     state.finder_status.set("")
-    state.finder_sound.set(True)
+    state.finder_sound.set(settings.finder_sound())
     _finder_stop.clear()
     navigation.push("finder")
     if channel > 0:
@@ -1772,12 +2482,21 @@ def back_from_finder() -> None:
     navigation.back()
 
 
+FINDER_SCAN_SECONDS = 8
+
+
 async def _finder_scan_task() -> None:
     global _board_busy
     from .. import bruce, finder
 
     channel = state.finder_channel.peek()
     state.finder_scanning.set(True)
+    waited = 0.0
+    while _board_busy and state.live_clients_scanning.peek() and waited < 5.0:
+        await asyncio.sleep(0.1)
+        waited += 0.1
+    state.finder_scan_started.set(time.monotonic())
+    start_ticking()
     _board_busy = True
     board = None
     try:
@@ -1786,7 +2505,7 @@ async def _finder_scan_task() -> None:
             state.finder_status.set("Плата недоступна: " + _board_open_reason())
             return
         client = finder.FinderClient(board)
-        devices = await asyncio.to_thread(client.devices, channel, 8)
+        devices = await asyncio.to_thread(client.devices, channel, FINDER_SCAN_SECONDS)
         state.finder_devices.set(devices)
         state.finder_selected.set(0)
         state.finder_status.set(
@@ -1800,6 +2519,7 @@ async def _finder_scan_task() -> None:
         if board is not None:
             await asyncio.to_thread(_release_board, board)
         _board_busy = False
+        state.finder_scan_started.set(0.0)
         state.finder_scanning.set(False)
 
 
@@ -1862,6 +2582,7 @@ def refresh_spectrum() -> None:
     """Sweep the nRF24 over the 2.4 GHz band again."""
     if state.spectrum_scanning.peek() or state.spectrum_deauthing.peek():
         return
+    cancel_live_clients()
     _spawn(_spectrum_scan_task())
 
 
@@ -1869,6 +2590,7 @@ def deauth_busiest_channel() -> None:
     """Deauth flood on the busiest channel the last scan found."""
     if state.spectrum_scanning.peek() or state.spectrum_deauthing.peek():
         return
+    cancel_live_clients()
     channel = state.spectrum_busiest.peek()
     if channel <= 0:
         return
@@ -1898,12 +2620,17 @@ async def _spectrum_scan_task() -> None:
         result = await asyncio.to_thread(client.scan, 12)
         state.spectrum_levels.set(list(result.levels))
         state.spectrum_busiest.set(result.busiest)
+        state.nrf24_present.set(True)
         state.spectrum_status.set(
             f"Самый загруженный канал: {result.busiest}" if result.busiest
             else "Активности в 2.4 ГГц не слышно")
     except bruce.BoardError as exc:
         state.spectrum_status.set(str(exc))
     except spectrum.SpectrumError as exc:
+        if "not found" in str(exc).lower():
+            state.nrf24_present.set(False)
+            state.spectrum_levels.set([])
+            state.spectrum_busiest.set(0)
         state.spectrum_status.set(str(exc))
     except Exception as exc:  # noqa: BLE001 - a failed scan must not take the UI down
         state.spectrum_status.set(f"Ошибка: {exc}")
@@ -1967,21 +2694,23 @@ def pick_capture_file() -> None:
 def open_capture(path: str | Path, *, choose_target: bool = False,
                  request: RunRequest | None = None, automatic: bool = False) -> None:
     """Crack an existing capture file, skipping the scan and live capture."""
-    _set_run_context("file", Path(path).name)
+    target_path = Path(path)
+    audit_net = state.audit_network.peek()
+    if audit_net is not None and audit_net.is_wep and not automatic:
+        start_wep_file_attack(target_path, audit_net)
+        return
+    _set_run_context("file", target_path.name)
     state.cracking_network.set(None)
     state.cancelled.set(False)
     state.capture_left.set(None)
-    if state.phase.peek() == "capture_targets":
-        navigation.replace("crack")
-    else:
-        navigation.push("crack")
-    request = request or RunRequest("file", _crack_options, capture_path=str(Path(path).resolve()))
+    navigation.replace("crack")
+    request = request or RunRequest("file", _crack_options, capture_path=str(target_path.resolve()))
     # After the navigation above, for the same reason as the other entry points:
     # the run screen has to arrive with its plan already drawn.
     state.log.set([])
     begin_run("convert", "crack")
     start_ticking()
-    _spawn(_open_capture(Path(path), choose_target=choose_target, request=request,
+    _spawn(_open_capture(target_path, choose_target=choose_target, request=request,
                          automatic=automatic))
 
 
@@ -2033,6 +2762,25 @@ async def _open_capture(path: Path, *, choose_target: bool = False,
         hash_path, report = await pipeline.convert_capture(path, options.bssid, state.push_log,
                                                            should_stop=cb.should_stop)
         if not report.ok:
+            from .. import wep
+            wep_packets = await asyncio.to_thread(wep.extract_wep_packets, path)
+            if wep_packets:
+                wep_target = Network(ssid=path.name, bssid=wep_packets[0].bssid, auth="WEP", protection="WEP")
+                state.push_log(f"WPA-хэшей нет, найдено {len(wep_packets)} WEP-пакетов — запускаю подбор WEP.")
+                result = await asyncio.to_thread(
+                    wep.crack_wep,
+                    wep_packets,
+                    ssid="",
+                    bssid=wep_target.bssid,
+                    pcap_path=path,
+                    runtime=float(settings.runtime()),
+                    on_log=state.push_log,
+                    on_progress=lambda pct: (state.progress_known.set(True), state.progress.set(pct)),
+                    cancel_check=state.cancelled.peek,
+                )
+                result.log = list(state.log.peek())
+                _show_completed_result(result, request)
+                return
             raise pipeline.PipelineError(
                 "В этом файле нет пригодных хэшей.\n\n" + hc22000.summarise(report)
             )
