@@ -38,6 +38,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, List, Sequence
 
+from . import hybrid, keyspace
+
 #: WPA-PSK is 8..63 bytes; anything shorter or longer can never be the answer.
 MIN_PSK_BYTES = 8
 MAX_PSK_BYTES = 63
@@ -239,36 +241,25 @@ def _rule_count(rules: Path) -> int:
 
 
 #: Hashcat built-in mask charset sizes for keyspace estimation.
-_MASK_CHARSETS: dict[str, int] = {
-    "d": 10,
-    "l": 26,
-    "u": 26,
-    "s": 33,
-    "a": 95,
-    "h": 16,
-    "H": 16,
-    "b": 256,
-}
+_MASK_CHARSETS = hybrid.MASK_CHARSETS
 
 
 def _mask_candidates(mask: str) -> float:
-    total = 1.0
-    i = 0
-    n = len(mask)
-    while i < n:
-        if mask[i] == "?" and i + 1 < n:
-            ch = mask[i + 1]
-            if ch != "?":
-                total *= _MASK_CHARSETS.get(ch, 1)
-            i += 2
-        else:
-            i += 1
-    return total
+    return hybrid.mask_keyspace(mask)
+
+
+def _wordlist_lines(path: Path | None) -> float:
+    if path is None:
+        return 0.0
+    try:
+        return path.stat().st_size / MEAN_CANDIDATE_BYTES
+    except OSError:
+        return 0.0
 
 
 @dataclass(frozen=True)
 class Stage:
-    """One hashcat run: a wordlist (optionally mutated) or a mask."""
+    """One hashcat run: wordlist, mutated wordlist, mask, hybrid, or combinator."""
 
     key: str
     title: str
@@ -277,20 +268,26 @@ class Stage:
     mask: str | None = None
     #: Exact candidate count when known; otherwise estimated from the file size.
     count: int | None = None
+    #: Optional explicit hashcat attack mode (0, 1, 3, 6, 7); None = infer.
+    attack_mode: int | None = None
+    #: Second wordlist for combinator (-a 1) stages.
+    second_wordlist: Path | None = None
 
     def candidates(self) -> float:
         """How many passwords this stage tries, to the best available estimate."""
         if self.count is not None:
             return float(self.count)
+        if self.attack_mode in (6, 7) or (self.wordlist is not None and self.mask is not None):
+            return hybrid.hybrid_candidates(_wordlist_lines(self.wordlist), self.mask or "")
+        if self.attack_mode == 1 or (self.wordlist is not None and self.second_wordlist is not None):
+            return hybrid.combinator_candidates(
+                _wordlist_lines(self.wordlist), _wordlist_lines(self.second_wordlist)
+            )
         if self.mask is not None:
             return _mask_candidates(self.mask)
         if self.wordlist is None:
             return 0.0
-        try:
-            size = self.wordlist.stat().st_size
-        except OSError:
-            return 0.0
-        lines = size / MEAN_CANDIDATE_BYTES
+        lines = _wordlist_lines(self.wordlist)
         if self.rules is not None:
             lines *= max(1, _rule_count(self.rules))
         return lines
@@ -354,6 +351,12 @@ def build_ladder(
     extra: str | Path | None = None,
     digit_masks: Sequence[str] = DIGIT_MASKS,
     masks: Sequence[str] = (),
+    include_hybrid: bool = True,
+    ru_cis: str | Path | None = None,
+    ru_cis_count: int | None = None,
+    ru_cis_bases: str | Path | None = None,
+    include_ru_phones: bool = False,
+    strong_rules: str | Path | None = None,
 ) -> List[Stage]:
     """Assemble the stages to run, in order, skipping anything not on disk.
 
@@ -398,8 +401,26 @@ def build_ladder(
                     rules_path,
                 )
             )
+        if (strong_path := path(strong_rules)) is not None and strong_path != path(rules):
+            stages.append(
+                Stage(
+                    "targeted_strong_rules",
+                    f"кандидаты сети + усиленные правила ({strong_path.name})",
+                    targeted_path,
+                    strong_path,
+                )
+            )
     if (quick_path := path(quick)) is not None:
         stages.append(Stage("quick", "частые пароли (4800)", quick_path))
+    if (ru_cis_path := path(ru_cis)) is not None:
+        stages.append(
+            Stage(
+                "ru_cis",
+                "даты и RU/CIS кандидаты",
+                ru_cis_path,
+                count=ru_cis_count,
+            )
+        )
     if (rockyou_path := path(rockyou)) is not None:
         stages.append(Stage("rockyou", "RockYou WPA", rockyou_path))
     # Ahead of the mutation stage, not after it. That stage is ~620M candidates
@@ -430,11 +451,50 @@ def build_ladder(
                     rules_path,
                 )
             )
+    # Hybrid attacks (-a 6 Wordlist+Mask, -a 7 Mask+Wordlist): catch common
+    # word+year / word+digits / prefix+word passwords before blind all-digit
+    # brute force.
+    if include_hybrid:
+        for spec in hybrid.build_hybrid_stages(
+            targeted=path(targeted),
+            quick=path(quick),
+        ):
+            stages.append(
+                Stage(
+                    spec.key,
+                    spec.title,
+                    wordlist=spec.wordlist,
+                    mask=spec.mask,
+                    attack_mode=spec.attack_mode,
+                )
+            )
+        if (ru_bases_path := path(ru_cis_bases)) is not None:
+            stages.append(
+                Stage(
+                    "hybrid_ru_bases_d2",
+                    "RU/CIS основы + 2 цифры (?d?d)",
+                    wordlist=ru_bases_path,
+                    mask="?d?d",
+                    attack_mode=hybrid.HYBRID_WORDLIST_MASK,
+                )
+            )
+            stages.append(
+                Stage(
+                    "hybrid_ru_bases_d4",
+                    "RU/CIS основы + 4 цифры/год (?d?d?d?d)",
+                    wordlist=ru_bases_path,
+                    mask="?d?d?d?d",
+                    attack_mode=hybrid.HYBRID_WORDLIST_MASK,
+                )
+            )
     # Last, and only because the masks are exhaustive: they will find every
     # all-digit password of this length whether or not anybody has ever typed
     # it. The extra list above already tried the ones that are real.
     for mask in digit_masks:
         stages.append(Stage("digits", f"цифры: {mask}", mask=mask))
+    if include_ru_phones:
+        for mask in keyspace.ru_phone_masks():
+            stages.append(Stage("ru_phones", f"телефон РФ: {mask}", mask=mask))
     return stages
 
 

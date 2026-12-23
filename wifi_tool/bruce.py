@@ -512,6 +512,34 @@ def parse_caps_output(text: str, *, remote_dir: str = HANDSHAKE_DIR) -> list[Rem
     return entries
 
 
+def parse_hunt_line(line: str) -> dict[str, object] | None:
+    """Parse ``WT_HUNT`` or ``WT_HUNT_END`` status lines from ``wthunt``."""
+    text = (line or "").strip()
+    if text.startswith("WT_HUNT "):
+        kv = {m.group("key"): m.group("value") for m in _WT_KV_RE.finditer(text[len("WT_HUNT "):])}
+        try:
+            return {
+                "event": "progress",
+                "channel": int(kv.get("ch", "0")),
+                "aps": int(kv.get("aps", "0")),
+                "pmkid": int(kv.get("pmkid", "0")),
+                "hs": int(kv.get("hs", "0")),
+            }
+        except ValueError:
+            return None
+    if text.startswith("WT_HUNT_END"):
+        kv = {m.group("key"): m.group("value") for m in _WT_KV_RE.finditer(text[len("WT_HUNT_END"):])}
+        try:
+            return {
+                "event": "end",
+                "aps": int(kv.get("aps", "0")),
+                "hs": int(kv.get("hs", "0")),
+            }
+        except ValueError:
+            return None
+    return None
+
+
 class Board:
     """One board, on one port, for the length of a capture run."""
 
@@ -1195,6 +1223,79 @@ class Board:
         if "WT_CAPS_END" not in out and "WT_CAP " not in out:
             return None
         return parse_caps_output(out, remote_dir=remote_dir)
+
+    def start_hunt(self, seconds: int = 60, *,
+                   on_progress: Callable[[dict[str, object]], None] | None = None,
+                   stop: object | None = None) -> dict[str, object]:
+        """Run autonomous channel-hopping PMKID/handshake collection via ``wthunt``."""
+        if self._serial is None:
+            raise BoardError("порт не открыт")
+        secs = max(5, min(600, int(seconds)))
+        self._drain()
+        self.write_raw(f"wthunt {secs}\r\n".encode("utf-8"))
+
+        deadline = time.monotonic() + secs + 15.0
+        buf = b""
+        sent_stop = False
+        summary: dict[str, object] = {"aps": 0, "pmkid": 0, "hs": 0, "stopped": False}
+
+        def _stop_requested() -> bool:
+            if stop is None:
+                return False
+            is_set = getattr(stop, "is_set", None)
+            if callable(is_set):
+                return bool(is_set())
+            if callable(stop):
+                return bool(stop())
+            return bool(stop)
+
+        while time.monotonic() < deadline:
+            if not sent_stop and _stop_requested():
+                try:
+                    self.write_raw(b"brkhunt\r\n")
+                except BoardError:
+                    pass
+                sent_stop = True
+                summary["stopped"] = True
+                deadline = min(deadline, time.monotonic() + 5.0)
+            try:
+                chunk = self._serial.read(4096)
+            except Exception as exc:
+                raise BoardError(f"чтение {self.info.port} прервано: {exc}") from exc
+            if not chunk:
+                time.sleep(0.01)
+                continue
+            buf += chunk
+            while b"\n" in buf:
+                raw_line, buf = buf.split(b"\n", 1)
+                line = raw_line.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                low = line.lower()
+                if "command not found" in low:
+                    self.wait_ready(timeout=2.0, initial=buf.decode("utf-8", "replace"))
+                    raise BoardCommandError(
+                        "Прошивка стика не поддерживает wthunt — обновите прошивку в Настройки → Стик."
+                    )
+                if line.startswith("WT_ERR"):
+                    self.wait_ready(timeout=2.0, initial=buf.decode("utf-8", "replace"))
+                    raise BoardCommandError(line)
+                parsed = parse_hunt_line(line)
+                if parsed is None:
+                    continue
+                if parsed["event"] == "progress":
+                    summary["aps"] = parsed["aps"]
+                    summary["pmkid"] = parsed["pmkid"]
+                    summary["hs"] = parsed["hs"]
+                    if on_progress is not None:
+                        on_progress(parsed)
+                elif parsed["event"] == "end":
+                    summary["aps"] = parsed["aps"]
+                    summary["hs"] = parsed["hs"]
+                    self.wait_ready(timeout=2.0, initial=buf.decode("utf-8", "replace"))
+                    return summary
+        self.wait_ready(timeout=2.0, initial=buf.decode("utf-8", "replace"))
+        return summary
 
     def captures_present(self, *, remote_dir: str = HANDSHAKE_DIR) -> list[RemoteFile]:
         """Captures waiting on the board, without pulling them yet.

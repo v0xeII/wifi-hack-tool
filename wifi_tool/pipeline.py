@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Callable, List
 from uuid import uuid4
 
-from . import app_dir, auto, capturer, converter, cracker, deauth, hc22000, stations
+from . import app_dir, auto, capturer, converter, cracker, deauth, hc22000, keyspace, stations
 from .assets import is_admin
 from .capturer import Backend, Interface
 from .models import CrackResult, Network
@@ -974,6 +974,10 @@ async def auto_attack(
     # 3. The ladder.
     workdir = Path(tempfile.gettempdir()) / f"wifi_tool_auto_{uuid4().hex}"
     targeted_path, targeted_count = auto.write_candidates(network, workdir / "targeted.txt")
+    ru_cis_path = workdir / "ru_cis.txt"
+    ru_cis_count = keyspace.write_ru_cis_wordlist(ru_cis_path)
+    ru_cis_bases_path = workdir / "ru_cis_bases.txt"
+    keyspace.write_ru_cis_bases(ru_cis_bases_path)
     stages = auto.build_ladder(
         targeted=targeted_path,
         targeted_count=targeted_count,
@@ -982,6 +986,10 @@ async def auto_attack(
         rules=Path(rules) if rules else r.rules,
         extra=find_extra_wordlist(ASSETS_DIR),
         masks=(mask,) if mask else (),
+        ru_cis=ru_cis_path,
+        ru_cis_count=ru_cis_count,
+        ru_cis_bases=ru_cis_bases_path,
+        include_ru_phones=True,
     )
     if not stages:
         raise PipelineError(
@@ -1018,6 +1026,8 @@ async def auto_attack(
             should_stop=cb.should_stop,
             mask=stage.mask,
             timeout=share,
+            attack_mode=stage.attack_mode,
+            second_wordlist=stage.second_wordlist,
         )
 
     try:

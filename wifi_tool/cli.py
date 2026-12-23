@@ -138,15 +138,19 @@ def _strip_self_path(argv: list[str]) -> list[str]:
     return [a for a in argv if os.path.normcase(os.path.abspath(a)) != self_path]
 
 
-def _run_doctor(argv: list[str]) -> int:
-    import json
-    from . import doctor
-
+def _ensure_cli_utf8() -> None:
     for _stream in (sys.stdout, sys.stderr):
         try:
             _stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError):
             pass
+
+
+def _run_doctor(argv: list[str]) -> int:
+    import json
+    from . import doctor
+
+    _ensure_cli_utf8()
     parser = argparse.ArgumentParser(prog="wifi-tool --doctor", description="Диагностика окружения")
     parser.add_argument("--json", action="store_true", help="вывести диагностику в JSON")
     opts = parser.parse_args(argv)
@@ -161,11 +165,7 @@ def _run_doctor(argv: list[str]) -> int:
 def _run_export_loot(argv: list[str]) -> int:
     from . import exporter, loot
 
-    for _stream in (sys.stdout, sys.stderr):
-        try:
-            _stream.reconfigure(encoding="utf-8", errors="replace")
-        except (AttributeError, ValueError):
-            pass
+    _ensure_cli_utf8()
     parser = argparse.ArgumentParser(prog="wifi-tool --export-loot", description="Экспорт найденных ключей")
     parser.add_argument("path", type=Path, help="путь к файлу отчёта (.md, .json, .csv)")
     parser.add_argument("--format", choices=("md", "json", "csv"), default=None,
@@ -182,6 +182,102 @@ def _run_export_loot(argv: list[str]) -> int:
     return 0
 
 
+def _run_batch_crack(argv: list[str]) -> int:
+    import dataclasses
+    import inspect
+    import json
+    from . import batch_crack
+
+    _ensure_cli_utf8()
+    parser = argparse.ArgumentParser(prog="wifi-tool --batch-crack",
+                                     description="Пакетный подбор всех захватов в captures/")
+    parser.add_argument("--captures-dir", type=Path, default=None, help="папка с захватами")
+    parser.add_argument("--wordlist", type=Path, default=None, help="словарь кандидатов")
+    parser.add_argument("--rules", type=Path, default=None, help="файл правил hashcat")
+    parser.add_argument("--mask", default=None, help="маска hashcat")
+    parser.add_argument("--timeout", type=float, default=None, help="лимит времени, сек")
+    parser.add_argument("--json", action="store_true", help="вывести результат в JSON")
+    opts = parser.parse_args(argv)
+    res = batch_crack.run_batch(
+        opts.captures_dir,
+        wordlist=opts.wordlist,
+        rules=opts.rules,
+        mask=opts.mask,
+        timeout=opts.timeout,
+    )
+    if inspect.isawaitable(res):
+        res = asyncio.run(res)
+    if opts.json:
+        payload = dataclasses.asdict(res) if dataclasses.is_dataclass(res) else res
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    else:
+        print(res)
+    return 0
+
+
+def _run_analyze(argv: list[str]) -> int:
+    import json
+    from . import analyzer
+
+    _ensure_cli_utf8()
+    parser = argparse.ArgumentParser(prog="wifi-tool --analyze",
+                                     description="Пассивный анализ Beacon/ProbeResp (PMF, WPS)")
+    parser.add_argument("path", type=Path, help="путь к .pcap/.pcapng/.cap файлу")
+    parser.add_argument("--json", action="store_true", help="вывести результат в JSON")
+    opts = parser.parse_args(argv)
+    try:
+        records = analyzer.analyze_capture(opts.path)
+    except (OSError, ValueError) as exc:
+        print(f"Ошибка анализа: {exc}", file=sys.stderr)
+        return 1
+    if opts.json:
+        print(json.dumps(records, ensure_ascii=False, indent=2))
+    else:
+        print(analyzer.format_analysis(records))
+    return 0
+
+
+def _run_wpasec_upload(argv: list[str]) -> int:
+    from . import wpasec
+
+    _ensure_cli_utf8()
+    parser = argparse.ArgumentParser(prog="wifi-tool --wpasec-upload",
+                                     description="Загрузить захват на wpa-sec (opt-in)")
+    parser.add_argument("path", type=Path, help="путь к файлу захвата")
+    parser.add_argument("--wpasec-key", default=None, help="API-ключ wpa-sec (или WPASEC_KEY)")
+    parser.add_argument("--base-url", default=wpasec.DEFAULT_BASE_URL, help="базовый URL wpa-sec")
+    opts = parser.parse_args(argv)
+    key = wpasec.resolve_api_key(opts.wpasec_key)
+    ok, msg = wpasec.upload_capture(opts.path, key, base_url=opts.base_url)
+    print(msg, file=sys.stdout if ok else sys.stderr)
+    return 0 if ok else 1
+
+
+def _run_wpasec_sync(argv: list[str]) -> int:
+    import dataclasses
+    import json
+    from . import wpasec
+
+    _ensure_cli_utf8()
+    parser = argparse.ArgumentParser(prog="wifi-tool --wpasec-sync",
+                                     description="Скачать найденные пароли с wpa-sec в loot")
+    parser.add_argument("--wpasec-key", default=None, help="API-ключ wpa-sec (или WPASEC_KEY)")
+    parser.add_argument("--base-url", default=wpasec.DEFAULT_BASE_URL, help="базовый URL wpa-sec")
+    parser.add_argument("--json", action="store_true", help="вывести результат в JSON")
+    opts = parser.parse_args(argv)
+    key = wpasec.resolve_api_key(opts.wpasec_key)
+    try:
+        added = wpasec.sync_potfile(key, base_url=opts.base_url)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Ошибка синхронизации wpa-sec: {exc}", file=sys.stderr)
+        return 1
+    if opts.json:
+        print(json.dumps([dataclasses.asdict(e) for e in added], ensure_ascii=False, indent=2))
+    else:
+        print(f"Синхронизировано новых записей wpa-sec: {len(added)}")
+    return 0
+
+
 def main() -> int:
     argv = _strip_self_path(sys.argv[1:])
     # ``wifi-tool --agent ...`` (or ``agent ...``) hands the run to the
@@ -195,6 +291,14 @@ def main() -> int:
         return _run_doctor(argv[1:])
     if argv and argv[0] in ("--export-loot", "export-loot"):
         return _run_export_loot(argv[1:])
+    if argv and argv[0] in ("--batch-crack", "batch-crack"):
+        return _run_batch_crack(argv[1:])
+    if argv and argv[0] in ("--analyze", "analyze"):
+        return _run_analyze(argv[1:])
+    if argv and argv[0] in ("--wpasec-upload", "wpasec-upload"):
+        return _run_wpasec_upload(argv[1:])
+    if argv and argv[0] in ("--wpasec-sync", "wpasec-sync"):
+        return _run_wpasec_sync(argv[1:])
     opts = _parse_args(argv)
     controller.configure_cracking(opts["crack_options"])
     # Answered on the command line means answered: the choice is stored now, so

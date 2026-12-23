@@ -88,7 +88,7 @@ def test_parse_capabilities_with_and_without_telemetry() -> None:
     wt_new = (
         "WT_INFO board=M5StickC Plus2 heap=123456 psram=2000000 flash=8388608 "
         "bat=87 uptime=420 fs_free=1500000 api=2 "
-        "caps=scan,clients,wep,capture,pmkid,find,spectrum,deauth,deauthap,caps "
+        "caps=scan,clients,wep,capture,pmkid,hunt,find,spectrum,deauth,deauthap,caps "
         "build=Dec 23 2026 16:00:00\n"
     )
     caps = bruce.parse_capabilities("Bruce 1.17\nDevice: M5StickC Plus2\n", wt_new)
@@ -99,6 +99,7 @@ def test_parse_capabilities_with_and_without_telemetry() -> None:
     assert caps.fs_free == 1500000
     assert caps.supports("caps")
     assert caps.supports("pmkid")
+    assert caps.supports("hunt")
     assert caps.supports("scan")
 
     # Backwards compatibility: older firmware without bat/uptime/fs_free.
@@ -376,11 +377,53 @@ def test_board_captures_wtcaps_and_fallback() -> None:
     print("board_captures wtcaps & fallback: ok")
 
 
+def test_parse_hunt_and_start_hunt() -> None:
+    p1 = bruce.parse_hunt_line("WT_HUNT ch=6 aps=12 pmkid=2 hs=1\r\n")
+    assert p1 == {"event": "progress", "channel": 6, "aps": 12, "pmkid": 2, "hs": 1}, p1
+    p2 = bruce.parse_hunt_line("WT_HUNT_END aps=15 hs=3\n")
+    assert p2 == {"event": "end", "aps": 15, "hs": 3}, p2
+    assert bruce.parse_hunt_line("noise line") is None
+
+    # Normal run with progress callbacks
+    board = bruce.Board(bruce.BoardInfo(port="COM99"))
+    board._serial = _FakeSerial([
+        b"WT_HUNT ch=1 aps=4 pmkid=1 hs=0\r\n",
+        b"WT_HUNT ch=6 aps=9 pmkid=2 hs=1\r\n",
+        b"WT_HUNT_END aps=9 hs=2\r\n# ",
+    ])
+    progress: list[dict] = []
+    summary = board.start_hunt(30, on_progress=progress.append)
+    assert board._serial.written[0] == b"wthunt 30\r\n"
+    assert len(progress) == 2 and progress[-1]["channel"] == 6
+    assert summary == {"aps": 9, "pmkid": 2, "hs": 2, "stopped": False}, summary
+
+    # Stop event sends brkhunt and exits cleanly
+    stop_ev = threading.Event()
+    stop_ev.set()
+    board2 = bruce.Board(bruce.BoardInfo(port="COM99"))
+    board2._serial = _FakeSerial([b"WT_HUNT_END aps=3 hs=1\r\n# "])
+    summary2 = board2.start_hunt(60, stop=stop_ev)
+    assert b"brkhunt\r\n" in board2._serial.written
+    assert summary2["stopped"] is True and summary2["hs"] == 1
+
+    # Older firmware without wthunt raises BoardCommandError fast
+    board3 = bruce.Board(bruce.BoardInfo(port="COM99"))
+    board3._serial = _FakeSerial([b"ERROR: command not found\r\n# "])
+    try:
+        board3.start_hunt(30)
+    except bruce.BoardCommandError:
+        pass
+    else:
+        raise AssertionError("start_hunt must raise BoardCommandError on command not found")
+    print("parse_hunt_line & start_hunt: ok")
+
+
 def main() -> None:
     test_parse_capabilities_with_and_without_telemetry()
     test_parse_caps_output()
     test_capture_line_buffered_split_chunks()
     test_open_first_busy_hint()
+    test_parse_hunt_and_start_hunt()
     test_finder_fast_fail_and_cleanup()
     test_spectrum_fast_fail()
     test_flasher_validate_firmware_chip_id()

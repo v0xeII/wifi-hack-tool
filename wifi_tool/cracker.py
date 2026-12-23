@@ -15,11 +15,12 @@ from pathlib import Path
 from typing import Callable, List
 from uuid import uuid4
 
-from . import app_dir
+from . import app_dir, hybrid
 from .options import validate_mask
 from .processes import terminate as _terminate
 
 HASHCAT_MODE = 22000
+SUPPORTED_ATTACK_MODES = frozenset({0, 1, 3, 6, 7})
 
 
 class HashcatError(RuntimeError):
@@ -240,6 +241,24 @@ def show_cracked(
 OPTIMIZED_KERNELS = True
 
 
+def _resolve_attack_mode(
+    attack_mode: int | None,
+    wordlist: Path | None,
+    mask: str | None,
+    second_wordlist: Path | None,
+) -> int:
+    """Resolve effective hashcat ``-a`` mode while staying backwards-compatible."""
+    if attack_mode is None:
+        if second_wordlist is not None:
+            return hybrid.COMBINATOR_MODE
+        if wordlist is not None and mask is not None:
+            return hybrid.HYBRID_WORDLIST_MASK
+        return 3 if mask is not None else 0
+    if attack_mode not in SUPPORTED_ATTACK_MODES:
+        raise HashcatError(f"неподдерживаемый режим атаки hashcat: -a {attack_mode}")
+    return attack_mode
+
+
 def _build_command(
     hashcat: Path,
     hashfile: Path,
@@ -253,6 +272,8 @@ def _build_command(
     resume: bool = False,
     resumable: bool = False,
     optimized: bool = OPTIMIZED_KERNELS,
+    attack_mode: int | None = None,
+    second_wordlist: Path | None = None,
 ) -> list[str]:
     session = session or f"wifi_tool_{uuid4().hex}"
     if resume:
@@ -261,6 +282,7 @@ def _build_command(
         # --status again is refused as a conflicting option, not merely
         # redundant.
         return [str(hashcat), f"--session={session}", "--restore"]
+    mode = _resolve_attack_mode(attack_mode, wordlist, mask, second_wordlist)
     cmd = [
         str(hashcat),
         "-m",
@@ -269,7 +291,7 @@ def _build_command(
         "--status-json",
         "--status-timer=1",
         f"--session={session}",
-        "-a", "3" if mask is not None else "0",
+        "-a", str(mode),
     ]
     if not resumable:
         # Default: no checkpoint is kept, so a run that stops leaves nothing
@@ -285,9 +307,19 @@ def _build_command(
         # hashcat 7.x: -p is --separator; the potfile path is long-form only.
         cmd.append(f"--potfile-path={potfile}")
     cmd.append(str(hashfile))
-    if mask is None and rules:
-        cmd += ["-r", str(rules)]
-    cmd.append(mask if mask is not None else str(wordlist))
+    # hashcat rejects -r with -a 1, -a 3, -a 6, and -a 7; only -a 0 uses rules.
+    if mode == 0:
+        if rules:
+            cmd += ["-r", str(rules)]
+        cmd.append(str(wordlist))
+    elif mode == 1:
+        cmd += [str(wordlist), str(second_wordlist)]
+    elif mode == 3:
+        cmd.append(str(mask))
+    elif mode == 6:
+        cmd += [str(wordlist), str(mask)]
+    elif mode == 7:
+        cmd += [str(mask), str(wordlist)]
     return cmd
 
 
@@ -305,6 +337,8 @@ async def crack(
     potfile: str | Path | None = None,
     session: str | None = None,
     resumable: bool = False,
+    attack_mode: int | None = None,
+    second_wordlist: str | Path | None = None,
 ) -> CrackOutcome:
     """Run hashcat against ``hashfile``; stream status and return the outcome.
 
@@ -323,6 +357,7 @@ async def crack(
     """
     hashfile = Path(hashfile)
     wordlist = Path(wordlist) if wordlist is not None else None
+    second_wl = Path(second_wordlist) if second_wordlist is not None else None
     rules = Path(rules) if rules else None
 
     # hashcat runs with cwd set to its own directory, so any relative path handed
@@ -330,6 +365,8 @@ async def crack(
     hashfile = hashfile.resolve()
     if wordlist is not None:
         wordlist = wordlist.resolve()
+    if second_wl is not None:
+        second_wl = second_wl.resolve()
     if rules:
         rules = rules.resolve()
 
@@ -347,6 +384,7 @@ async def crack(
     session_log = exe.parent / f"{session}.log"
     session_restore = exe.parent / f"{session}.restore"
     resuming = resumable and session_restore.is_file()
+    mode = _resolve_attack_mode(attack_mode, wordlist, mask, second_wl)
 
     if not resuming:
         # These only matter for a fresh invocation: a restore replays the
@@ -354,23 +392,43 @@ async def crack(
         # refuses to be handed any of them again.
         if not hashfile.is_file():
             raise HashcatError(f"файл хэшей не найден: {hashfile}")
-        if mask is not None:
+        if mode == 3:
+            if mask is None:
+                raise HashcatError("для режима маски (-a 3) нужна маска")
             try:
                 validate_mask(mask)
             except ValueError as exc:
                 raise HashcatError(str(exc)) from exc
             if rules is not None:
                 raise HashcatError("Правила словаря не применяются к маске")
-        elif wordlist is None or not wordlist.is_file():
-            raise HashcatError(f"словарь не найден: {wordlist}")
-        if rules is not None and not rules.is_file():
-            raise HashcatError(f"файл правил не найден: {rules}")
+        elif mode in (6, 7):
+            if wordlist is None or not wordlist.is_file():
+                raise HashcatError(f"словарь не найден: {wordlist}")
+            if mask is None:
+                raise HashcatError(f"для гибридного режима (-a {mode}) нужна маска")
+            try:
+                hybrid.validate_hybrid_mask(mask)
+            except ValueError as exc:
+                raise HashcatError(str(exc)) from exc
+            rules = None
+        elif mode == 1:
+            if wordlist is None or not wordlist.is_file():
+                raise HashcatError(f"словарь не найден: {wordlist}")
+            if second_wl is None or not second_wl.is_file():
+                raise HashcatError(f"второй словарь не найден: {second_wl}")
+            rules = None
+        else:
+            if wordlist is None or not wordlist.is_file():
+                raise HashcatError(f"словарь не найден: {wordlist}")
+            if rules is not None and not rules.is_file():
+                raise HashcatError(f"файл правил не найден: {rules}")
     if timeout is not None and (timeout <= 0 or not math.isfinite(timeout)):
         raise HashcatError("лимит времени должен быть положительным числом")
 
     potfile = Path(potfile).resolve() if potfile else exe.parent / "wifi_tool.potfile"
     cmd = _build_command(exe, hashfile, wordlist, rules, potfile, mask=mask, timeout=timeout,
-                         session=session, resume=resuming, resumable=resumable)
+                         session=session, resume=resuming, resumable=resumable,
+                         attack_mode=mode, second_wordlist=second_wl)
     started = time.monotonic()
     outcome = CrackOutcome(session=session)
 
