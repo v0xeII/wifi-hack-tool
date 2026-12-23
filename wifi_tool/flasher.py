@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -28,6 +29,7 @@ MAX_APP_BYTES = 0x4E0000
 BAUD = "921600"
 
 _ESP_IMAGE_MAGIC = b"\xe9"
+_ESP32_CHIP_ID = 0x0000
 _PROGRESS_RE = re.compile(r"\((\d+)\s*%\)")
 _PIO_PYTHON = Path.home() / ".platformio" / "penv" / "Scripts" / "python.exe"
 _PIO_ESPTOOL = Path.home() / ".platformio" / "packages" / "tool-esptoolpy" / "esptool.py"
@@ -73,10 +75,16 @@ def validate_firmware(path: Path) -> None:
             f"Файл прошивки больше раздела app ({size} > {MAX_APP_BYTES} байт)"
         )
     with path.open("rb") as fh:
-        magic = fh.read(1)
-    if magic != _ESP_IMAGE_MAGIC:
+        header = fh.read(24)
+    if len(header) < 24 or header[:1] != _ESP_IMAGE_MAGIC:
+        magic = header[:1].hex() if header else "EOF"
         raise ValueError(
-            f"Неверный заголовок ESP32-образа (ожидался 0xE9, получен {magic.hex() or 'EOF'})"
+            f"Неверный заголовок ESP32-образа (ожидался 0xE9, получен {magic})"
+        )
+    chip_id = int.from_bytes(header[12:14], "little")
+    if chip_id != _ESP32_CHIP_ID:
+        raise ValueError(
+            f"Образ собран не под ESP32 (chip_id=0x{chip_id:04X}, ожидался 0x{_ESP32_CHIP_ID:04X})"
         )
 
 
@@ -168,32 +176,48 @@ def flash_app(
             env=env,
         )
         assert proc.stdout is not None
-        for raw in proc.stdout:
-            line = raw.rstrip("\r\n")
-            if not line:
-                continue
-            last_lines.append(line)
-            if len(last_lines) > 12:
-                last_lines.pop(0)
-            match = _PROGRESS_RE.search(line)
-            if match and on_progress is not None:
-                try:
-                    on_progress(max(0, min(100, int(match.group(1)))))
-                except ValueError:
-                    pass
-            log(f"[esptool] {line}")
-        code = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+
+        def _drain_stdout() -> None:
+            assert proc.stdout is not None
+            try:
+                for raw in proc.stdout:
+                    line = raw.rstrip("\r\n")
+                    if not line:
+                        continue
+                    last_lines.append(line)
+                    if len(last_lines) > 12:
+                        last_lines.pop(0)
+                    match = _PROGRESS_RE.search(line)
+                    if match and on_progress is not None:
+                        try:
+                            on_progress(max(0, min(100, int(match.group(1)))))
+                        except ValueError:
+                            pass
+                    log(f"[esptool] {line}")
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=_drain_stdout, name="esptool-stdout", daemon=True)
+        reader.start()
         try:
-            proc.kill()
-        except Exception:
-            pass
-        return FlashResult(
-            ok=False,
-            message="Прошивка превысила таймаут. Проверьте кабель и повторите.",
-            port=clean_port,
-            firmware=target_fw,
-        )
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            reader.join(timeout=1.0)
+            return FlashResult(
+                ok=False,
+                message="Прошивка превысила таймаут. Проверьте кабель и повторите.",
+                port=clean_port,
+                firmware=target_fw,
+            )
+        reader.join(timeout=2.0)
     except OSError as exc:
         return FlashResult(
             ok=False,

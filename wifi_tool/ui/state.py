@@ -24,6 +24,8 @@ network_scroll_offset: Signal = Signal(0, name="network_scroll_offset")
 scan_query: Signal = Signal("", name="scan_query")
 scan_query_cursor: Signal = Signal(0, name="scan_query_cursor")
 scan_anchor: Signal = Signal("", name="scan_anchor")
+sort_mode: Signal = Signal("signal", name="sort_mode")
+filter_mode: Signal = Signal("all", name="filter_mode")
 scanning: Signal = Signal(False, name="scanning")
 scan_error: Signal = Signal("", name="scan_error")
 scan_notice: Signal = Signal("", name="scan_notice")
@@ -256,6 +258,12 @@ spectrum_status: Signal = Signal("", name="spectrum_status")
 spectrum_last_deauth: Signal = Signal("", name="spectrum_last_deauth")
 
 
+# Cracked keys & local captures loot view inside Главная.
+loot_entries: Signal = Signal([], name="loot_entries")
+loot_selected: Signal = Signal(0, name="loot_selected")
+loot_notice: Signal = Signal("", name="loot_notice")
+loot_captures_count: Signal = Signal(0, name="loot_captures_count")
+
 def reset() -> None:
     """Reset all state back to a fresh scan screen.
 
@@ -275,6 +283,8 @@ def reset() -> None:
     scan_query.set("")
     scan_query_cursor.set(0)
     scan_anchor.set("")
+    sort_mode.set("signal")
+    filter_mode.set("all")
     scanning.set(False)
     scan_error.set("")
     scan_notice.set("")
@@ -355,6 +365,10 @@ def reset() -> None:
     spectrum_deauthing.set(False)
     spectrum_status.set("")
     spectrum_last_deauth.set("")
+    loot_entries.set([])
+    loot_selected.set(0)
+    loot_notice.set("")
+    loot_captures_count.set(0)
 
 
 def network_identity(network) -> str:

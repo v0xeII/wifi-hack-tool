@@ -5,7 +5,7 @@ from opentui import Box, Row, click_handler, component
 from opentui.hooks import use_keyboard, use_paste, use_terminal_dimensions
 
 from .... import profiles
-from ... import controls, dialogs, motion, state
+from ... import board_captures, commands, controller, controls, dialogs, motion, state
 from ...actions import Action, is_ctrl, key_of
 from ...board_setup import short_status as stick_status
 from ...controller import (deauth_busiest_channel, open_audit, open_page,
@@ -17,17 +17,24 @@ from ...theme import (ACCENT, ERROR, MAX_WORKSPACE_WIDTH, SUCCESS, TEXT_PRIMARY,
 from ...widgets import (col, edit_preview, list_viewport, spinner_frame,
                         text_line, truncate, workspace, workspace_footer,
                         workspace_header)
-from . import saved_view, spectrum_widget
+from . import filters, loot_view, saved_view, spectrum_widget
 
 
 def filtered_networks() -> list[tuple[int, object]]:
     terms = state.scan_query.peek().casefold().split()
     nets = state.networks.peek()
     if not terms:
-        return list(enumerate(nets))
-    return [(i, net) for i, net in enumerate(nets)
-            if all(term in f"{net.label} {net.bssid} {net.auth} {net.protection} {net.channel}".casefold()
-                   for term in terms)]
+        matched = list(enumerate(nets))
+    else:
+        matched = [(i, net) for i, net in enumerate(nets)
+                   if all(term in f"{net.label} {net.bssid} {net.auth} {net.protection} {net.channel}".casefold()
+                          for term in terms)]
+    return filters.apply(
+        matched,
+        sort_mode=state.sort_mode.peek(),
+        filter_mode=state.filter_mode.peek(),
+        live_clients=state.live_clients.peek(),
+    )
 
 
 def ensure_selection() -> None:
@@ -77,12 +84,25 @@ def _clients(net) -> tuple[str, str]:
 
 def home_actions() -> list[Action]:
     """Actions shown in the Главная popup menu (no bottom button clutter)."""
+    board_ready = (
+        not controller._board_busy
+        and (bool(state.board.peek())
+             or any(getattr(info, "known", False) for info in state.stick_ports.peek()))
+    )
     items = [
         Action("Настройки", lambda: open_page("settings"), primary=True,
                identifier="settings", category="Основное"),
         Action("Обновить сети", request_rescan, enabled=not state.scanning.peek(),
                identifier="refresh", category="Основное"),
+        Action("Найденные ключи", loot_view.open_loot,
+               identifier="loot", category="Основное"),
     ]
+    if board_ready:
+        items.append(Action("Захваты с платы", board_captures.browse, enabled=True,
+                            identifier="board_captures", category="Источники"))
+    if (state.last_result.peek() or state.result.peek()) is not None:
+        items.append(Action("Последний результат", commands.show_last_result,
+                            identifier="last_result", category="Переходы"))
     if profiles.HISTORY_ENABLED:
         items.append(Action("Ключи Windows", saved_boot,
                             identifier="saved", category="Основное"))
@@ -154,6 +174,9 @@ def _on_key(event) -> None:
     if phase == "saved":
         saved_view.handle_key(event)
         return
+    if phase == "loot":
+        loot_view.handle_key(event)
+        return
     if phase != "scan":
         return
     event.stop_propagation()
@@ -201,6 +224,14 @@ def _on_key(event) -> None:
         open_page("settings")
     elif key == "r":
         request_rescan()
+    elif key == "o":
+        state.sort_mode.set(filters.cycle_sort(state.sort_mode.peek()))
+        ensure_selection()
+    elif key == "f":
+        state.filter_mode.set(filters.cycle_filter(state.filter_mode.peek()))
+        ensure_selection()
+    elif key == "l":
+        loot_view.open_loot()
     elif key == "n" and spectrum_widget.is_present():
         refresh_spectrum()
     elif key == "d" and spectrum_widget.is_present():
@@ -220,7 +251,9 @@ def _on_key(event) -> None:
 def _widths(width: int) -> dict[str, int]:
     available = max(20, width - 4)
     # auth >= 10 ensures "Открытая" always has a visual gap before "Устр."
-    widths = {"mark": 2, "signal": 11, "bssid": 0, "enc": 0, "auth": 10, "clients": 5}
+    widths = {"mark": 2, "signal": 11, "chan": 0, "bssid": 0, "enc": 0, "auth": 10, "clients": 5}
+    if available >= 68:
+        widths["chan"] = 5
     if available >= 82:
         widths["bssid"] = 18
     if available >= 98:
@@ -260,12 +293,25 @@ def HomePage() -> Box:
             workspace_footer(width=width, hint=hint),
             width=terminal_width, height=height,
         )
+    if phase == "loot":
+        for sig in (state.loot_entries, state.loot_selected, state.loot_notice,
+                    state.loot_captures_count, state.revealed_secret, state.control_focus):
+            sig()
+        title, context, body, hint = loot_view.render(width, height)
+        return workspace(
+            workspace_header(title, context, width=width),
+            *body,
+            workspace_footer(width=width, hint=hint),
+            width=terminal_width, height=height,
+        )
 
     # Scoped subscriptions strictly for the Главная network list view.
     nets = state.networks()
     selected = state.selected()
     query = state.scan_query()
     state.scan_query_cursor()
+    sort_mode = state.sort_mode()
+    filter_mode = state.filter_mode()
     live_clients_scanning = state.live_clients_scanning()
     state.live_clients()
     scanning, error, notice = state.scanning(), state.scan_error(), state.scan_notice()
@@ -309,11 +355,13 @@ def HomePage() -> Box:
     list_width = (width - spectrum_widget.SIDE_PANEL_WIDTH) if nrf_on_right else width
     list_inner = max(8, list_width - 4)
     selected_pos = next((j for j, (i, _) in enumerate(items) if i == selected), 0)
-    token = (list_width, height, id(nets), query)
+    token = (list_width, height, id(nets), query, sort_mode, filter_mode)
     start, indices = motion.window("home", len(items), room, selected_pos, token=token)
 
     widths = _widths(list_width)
     head = [col("", widths["mark"]), col("Сеть", widths["ssid"]), col("Сигнал", widths["signal"])]
+    if widths["chan"]:
+        head.append(col("Кан.", widths["chan"]))
     if widths["bssid"]:
         head.append(col("BSSID", widths["bssid"]))
     if widths["enc"]:
@@ -338,6 +386,8 @@ def HomePage() -> Box:
                 fg=ACCENT if chosen and list_active else TEXT_PRIMARY, bold=chosen),
             col(f"{meter} {net.signal}%", widths["signal"], fg=meter_color),
         ]
+        if widths["chan"]:
+            cells.append(col(str(net.channel or "—"), widths["chan"], fg=TEXT_SECONDARY))
         if widths["bssid"]:
             cells.append(col(net.bssid, widths["bssid"], fg=TEXT_SECONDARY))
         if widths["enc"]:
@@ -364,7 +414,12 @@ def HomePage() -> Box:
             rows = [text_line("Сети не найдены", list_inner, color=WARNING),
                     text_line("R — повторить поиск · Esc — меню", list_inner)]
 
-    list_title = f"Сети ({len(items)})" + (f" из {len(nets)}" if query else "")
+    badge = filters.active_badge(sort_mode, filter_mode)
+    list_title = (
+        f"Сети ({len(items)})"
+        + (f" из {len(nets)}" if query or filter_mode != "all" else "")
+        + badge
+    )
     listing = list_viewport(
         list_title, *rows, height=list_height, focused=list_active,
         scroll=(len(items), room, start) if items else None,
@@ -461,7 +516,7 @@ def HomePage() -> Box:
     if focus == "search":
         hint = "Введите текст · Enter/Esc список · ↑↓ сеть"
     else:
-        hint = "↑↓ сеть · Enter/→ открыть · / поиск · R обновить · Esc/Tab меню"
+        hint = "↑↓ сеть · Enter открыть · / поиск · O сорт · F фильтр · L ключи · Esc меню"
         if show_nrf:
             hint += " · N скан nRF24 · D deauth"
 

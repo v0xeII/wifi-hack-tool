@@ -142,6 +142,56 @@ def _toggle_details() -> None:
     state.network_details_open.set(not state.network_details_open.peek())
 
 
+def _exporter_module():
+    try:
+        from .... import exporter
+        return exporter
+    except Exception:
+        return None
+
+
+def _append_result_log(message: str) -> None:
+    result = state.result.peek()
+    if result is not None and isinstance(result.log, list):
+        result.log.append(message)
+    state.push_log(message)
+
+
+def _copy_password() -> None:
+    result = state.result.peek()
+    if result is None or not result.password:
+        return
+    exp = _exporter_module()
+    if exp is None:
+        _append_result_log("Модуль экспорта недоступен")
+        return
+    try:
+        ok, message = exp.copy_to_clipboard(result.password)
+    except Exception as exc:
+        ok, message = False, str(exc)
+    _append_result_log("Пароль скопирован в буфер обмена" if ok else f"Не удалось скопировать: {message}")
+
+
+def _export_report(out_path: Path | None = None) -> None:
+    result = state.result.peek()
+    if result is None:
+        return
+    exp = _exporter_module()
+    if exp is None:
+        _append_result_log("Модуль экспорта недоступен")
+        return
+    if out_path is None:
+        raw_name = (result.network.ssid or result.network.bssid or "network")
+        slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in raw_name).strip("_") or "network"
+        out_path = Path("reports") / f"report-{slug}.md"
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        saved = exp.export_result(result, out_path, fmt="md", redact=False)
+        _append_result_log(f"Отчёт сохранён: {saved}")
+    except Exception as exc:
+        _append_result_log(f"Ошибка экспорта отчёта: {exc}")
+
+
 def result_actions(has_result: bool = True) -> list[Action]:
     result = state.result.peek()
     actions: list[Action] = []
@@ -151,6 +201,9 @@ def result_actions(has_result: bool = True) -> list[Action]:
         actions.append(Action("Скрыть пароль" if revealed else "Показать пароль",
                               _toggle_password, primary=True, identifier="secret",
                               category="Основное"))
+    if has_result and result is not None and result.password:
+        actions.append(Action("Копировать пароль", _copy_password,
+                              identifier="copy", category="Основное"))
     if has_result and result is not None and not result.success and _missing_components():
         actions.append(Action("Идёт установка…" if downloading else "Установить компоненты",
                               _install_now, enabled=not downloading,
@@ -174,6 +227,9 @@ def result_actions(has_result: bool = True) -> list[Action]:
     if result is not None and (result.error or result.remedy or result.summary):
         label = "Скрыть подробности" if state.network_details_open.peek() else "Подробности"
         actions.append(Action(label, _toggle_details, category="Сведения"))
+    if has_result and result is not None:
+        actions.append(Action("Экспорт отчёта", _export_report,
+                              identifier="export", category="Сведения"))
     return group_actions(actions)
 
 
@@ -227,6 +283,15 @@ def handle_key(event) -> None:
         return
     if key == "p" and _masked(state.result.peek()):
         _toggle_password()
+        return
+    if key == "c":
+        value = state.result.peek()
+        if value is not None and value.password:
+            _copy_password()
+        return
+    if key == "e":
+        if state.result.peek() is not None:
+            _export_report()
         return
     if key == "r":
         value = state.result.peek()
@@ -296,7 +361,7 @@ def render(width: int, height: int) -> tuple[list, str]:
                       focused=focus == "log", border_style="rounded",
                       on_focus=lambda: controls.set_focus("network_result", "log")),
     ])
-    hint = ("←→ кнопка · Enter · P пароль · R повтор · I скрыть · S параметры · Esc"
+    hint = ("←→ кнопка · Enter · P пароль · C копир. · E экспорт · R повтор · I скрыть · Esc"
             if show_details else
-            "←→ кнопка · Enter · P пароль · R повтор · I подробн. · S параметры · Esc назад")
+            "←→ кнопка · Enter · P пароль · C копир. · E экспорт · R повтор · I подробн. · Esc")
     return body, hint

@@ -148,6 +148,16 @@ class FinderClient:
     def __init__(self, board) -> None:
         self.board = board
 
+    def _drain_board(self) -> None:
+        drain = getattr(self.board, "_drain", None)
+        if callable(drain):
+            drain()
+
+    def _wait_ready(self, initial: bytes = b"") -> None:
+        wait = getattr(self.board, "wait_ready", None)
+        if callable(wait):
+            wait(timeout=1.5, initial=initial.decode("utf-8", "replace"))
+
     def devices(self, channel: int, seconds: int = 8) -> list[FinderDevice]:
         """Every transmitter the board hears for ``seconds`` on ``channel``.
 
@@ -155,6 +165,7 @@ class FinderClient:
         end, and ``send`` gives up after a second of silence -- which is exactly
         what a working scan looks like from the host side.
         """
+        self._drain_board()
         self.board.write_raw(f"wtdevices {channel} {seconds}\r\n".encode())
         deadline = time.monotonic() + seconds + 8
         buffer = b""
@@ -168,9 +179,14 @@ class FinderClient:
                 line, buffer = buffer.split(b"\n", 1)
                 text = line.decode("utf-8", "replace")
                 lines.append(text)
+                if "command not found" in text.lower():
+                    self._wait_ready(buffer)
+                    raise FinderError("прошивка стика не поддерживает wtdevices")
                 if text.startswith("WT_SCAN_END"):
+                    self._wait_ready(buffer)
                     return parse_devices(lines)
                 if text.startswith("WT_ERR"):
+                    self._wait_ready(buffer)
                     raise FinderError(text.strip())
         raise FinderError("плата не закончила сканирование устройств")
 
@@ -190,10 +206,12 @@ class FinderClient:
         target = normalize_mac(mac)
         if not target:
             raise ValueError(f"Некорректный MAC: {mac!r}")
+        self._drain_board()
         self.board.write_raw(f"wtfind {target} {channel}\r\n".encode())
         deadline = time.monotonic() + 600
         buffer = b""
         started = False
+        failed_early = False
         sent_sound: bool | None = None
 
         def sync_sound() -> None:
@@ -217,6 +235,14 @@ class FinderClient:
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
                     text = line.decode("utf-8", "replace")
+                    if "command not found" in text.lower():
+                        failed_early = True
+                        self._wait_ready(buffer)
+                        raise FinderError("прошивка стика не поддерживает wtfind")
+                    if text.startswith("WT_ERR"):
+                        failed_early = True
+                        self._wait_ready(buffer)
+                        raise FinderError(text.strip())
                     if text.startswith("WT_FIND"):
                         started = True
                         sync_sound()
@@ -225,4 +251,6 @@ class FinderClient:
                         on_rssi(rssi)
                 sync_sound()
         finally:
-            self.board.write_raw(b"brkfind\r\n")
+            if not failed_early:
+                self.board.write_raw(b"brkfind\r\n")
+                self._wait_ready()

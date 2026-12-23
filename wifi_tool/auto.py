@@ -238,6 +238,34 @@ def _rule_count(rules: Path) -> int:
     return _RULE_CACHE[rules]
 
 
+#: Hashcat built-in mask charset sizes for keyspace estimation.
+_MASK_CHARSETS: dict[str, int] = {
+    "d": 10,
+    "l": 26,
+    "u": 26,
+    "s": 33,
+    "a": 95,
+    "h": 16,
+    "H": 16,
+    "b": 256,
+}
+
+
+def _mask_candidates(mask: str) -> float:
+    total = 1.0
+    i = 0
+    n = len(mask)
+    while i < n:
+        if mask[i] == "?" and i + 1 < n:
+            ch = mask[i + 1]
+            if ch != "?":
+                total *= _MASK_CHARSETS.get(ch, 1)
+            i += 2
+        else:
+            i += 1
+    return total
+
+
 @dataclass(frozen=True)
 class Stage:
     """One hashcat run: a wordlist (optionally mutated) or a mask."""
@@ -255,7 +283,7 @@ class Stage:
         if self.count is not None:
             return float(self.count)
         if self.mask is not None:
-            return 10.0 ** self.mask.count("?d")
+            return _mask_candidates(self.mask)
         if self.wordlist is None:
             return 0.0
         try:

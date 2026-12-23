@@ -83,13 +83,13 @@ def iface():
 class FrameTests(unittest.TestCase):
     def test_the_frame_is_the_shape_a_client_believes(self):
         frame = deauth.build_frame(BSSID)
-        # 2 control+duration, 3 addresses of 6, 2 sequence control, 1 reason.
-        self.assertEqual(len(frame), 25)
+        # 2 control+duration, 3 addresses of 6, 2 sequence control, 2-byte LE reason.
+        self.assertEqual(len(frame), 26)
         self.assertEqual(frame[0], 0xC0, "management frame, subtype deauthentication")
         self.assertEqual(frame[4:10], b"\xff" * 6, "must be broadcast to reach every client")
         self.assertEqual(frame[10:16], bytes.fromhex("aabbccddeeff"), "sent by the AP")
         self.assertEqual(frame[16:22], bytes.fromhex("aabbccddeeff"), "from the AP")
-        self.assertEqual(frame[24], deauth.REASON_CODE)
+        self.assertEqual(frame[24:26], bytes((deauth.REASON_CODE, 0)))
 
     def test_bssids_are_accepted_in_either_notation(self):
         for value in (BSSID, BSSID.upper(), "AA-BB-CC-DD-EE-FF"):

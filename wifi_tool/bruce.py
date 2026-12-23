@@ -163,6 +163,7 @@ class RemoteFile:
     path: str
     size: int = 0
     is_dir: bool = False
+    crc32: str = ""
 
     @property
     def bssid(self) -> str:
@@ -286,7 +287,7 @@ def _looks_like_bruce(text: str) -> bool:
 
 #: Modern WiFi Toolkit modem API capabilities returned by ``wtinfo``.
 LEGACY_TOOLKIT_CAPS = ("capture", "find", "spectrum", "deauth")
-_WT_KV_RE = re.compile(r"(?P<key>[a-z_]+)=(?P<value>[^\s]+)")
+_WT_KV_RE = re.compile(r"(?P<key>[a-z][a-z0-9_]*)=(?P<value>[^\s]+)")
 _WT_DEAUTH_AP_RE = re.compile(
     r"WT_DEAUTH_AP\s+mac=(?P<mac>[0-9A-Fa-f:]+)\s+channel=(?P<ch>\d+)\s+frames=(?P<frames>\d+)\s+secs=(?P<secs>\d+)"
 )
@@ -305,6 +306,9 @@ class BoardCapabilities:
     heap: int = 0
     psram: int = 0
     flash: int = 0
+    battery: int | None = None
+    uptime: int = 0
+    fs_free: int = 0
 
     @property
     def is_stock_bruce(self) -> bool:
@@ -366,6 +370,20 @@ def parse_capabilities(info_text: str, wtinfo_text: str) -> BoardCapabilities:
             flash = int(kv.get("flash", "0"))
         except ValueError:
             flash = 0
+        battery: int | None = None
+        if "bat" in kv:
+            try:
+                battery = int(kv["bat"])
+            except ValueError:
+                battery = None
+        try:
+            uptime = int(kv.get("uptime", "0"))
+        except ValueError:
+            uptime = 0
+        try:
+            fs_free = int(kv.get("fs_free", "0"))
+        except ValueError:
+            fs_free = 0
         caps_raw = kv.get("caps", "")
         caps = tuple(c.strip() for c in caps_raw.split(",") if c.strip()) if caps_raw else LEGACY_TOOLKIT_CAPS
         status = "ready" if (api_ver >= 2 or "scan" in caps) else "outdated_toolkit"
@@ -379,6 +397,9 @@ def parse_capabilities(info_text: str, wtinfo_text: str) -> BoardCapabilities:
             heap=heap,
             psram=psram,
             flash=flash,
+            battery=battery,
+            uptime=uptime,
+            fs_free=fs_free,
         )
 
     lowered_wt = (wtinfo_text or "").lower()
@@ -466,6 +487,28 @@ def parse_clients_output(text: str) -> dict[str, int]:
             continue
         counts[bssid] = count
     return counts
+
+
+def parse_caps_output(text: str, *, remote_dir: str = HANDSHAKE_DIR) -> list[RemoteFile]:
+    """Parse ``WT_CAP name=... size=... crc32=...`` lines from ``wtcaps``."""
+    entries: list[RemoteFile] = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line.startswith("WT_CAP "):
+            continue
+        kv = {m.group("key"): m.group("value") for m in _WT_KV_RE.finditer(line[len("WT_CAP "):])}
+        name = kv.get("name", "").strip()
+        if not name:
+            continue
+        try:
+            size = max(0, int(kv.get("size", "0")))
+        except ValueError:
+            size = 0
+        crc = kv.get("crc32", "").strip().lower()
+        if len(crc) != 8 or any(ch not in "0123456789abcdef" for ch in crc):
+            crc = ""
+        entries.append(RemoteFile(name=name, path=_join(remote_dir, name), size=size, crc32=crc))
+    return entries
 
 
 class Board:
@@ -1078,6 +1121,20 @@ class Board:
         except Exception as exc:  # noqa: BLE001 - reported as a board problem
             raise BoardError(f"Не удалось отправить команду плате: {exc}") from exc
         spoken = ""
+        line_buf = b""
+
+        def _process_line(raw_line: bytes) -> None:
+            nonlocal spoken
+            text = raw_line.decode("utf-8", "replace")
+            if text:
+                spoken += text + "\n"
+            if on_clients is not None:
+                for report in _CLIENTS_RE.finditer(text):
+                    on_clients(int(report.group("clients")), int(report.group("eapol")))
+            if on_output is not None:
+                for entry in _loggable(text):
+                    on_output(entry)
+
         while time.monotonic() < deadline:
             try:
                 chunk = self._serial.read(4096)
@@ -1091,32 +1148,45 @@ class Board:
                 time.sleep(0.005)
                 continue
             buf += chunk
-            if on_clients is not None:
-                # Every match, not the first: the board reports once a few
-                # seconds, and a single read can easily carry several lines.
-                for report in _CLIENTS_RE.finditer(chunk.decode("utf-8", "replace")):
-                    on_clients(int(report.group("clients")), int(report.group("eapol")))
-            if on_output is not None:
-                fresh = _only_new(spoken, chunk)
-                if fresh:
-                    spoken += fresh
-                    for text in _loggable(fresh):
-                        on_output(text)
+            line_buf += chunk
+            while b"\n" in line_buf:
+                raw_line, line_buf = line_buf.split(b"\n", 1)
+                _process_line(raw_line)
             if self.capture_saved(buf):
-                if on_output is not None:
-                    for text in _loggable(_only_new(spoken, b"")):
-                        on_output(text)
+                if line_buf:
+                    _process_line(line_buf)
+                    line_buf = b""
                 return buf.decode("utf-8", "replace")
             if _READY_PROMPT.search(buf) or b"command not found" in buf.lower():
+                if line_buf:
+                    _process_line(line_buf)
+                    line_buf = b""
                 raise BoardCommandError(
                     "Плата завершила команду без сохранения захвата: " + _short(buf.decode("utf-8", "replace")))
-        if on_output is not None:
-            for text in _loggable(_only_new(spoken, b"")):
-                on_output(text)
+        if line_buf:
+            _process_line(line_buf)
         raise BoardError(
             "Плата не закончила захват за отведённое время"
             + (f" (плата написала: {_short(spoken)})" if spoken.strip() else "")
         )
+
+    def list_captures_manifest(self, *, remote_dir: str = HANDSHAKE_DIR,
+                               timeout: float = 15.0) -> list[RemoteFile] | None:
+        """List stored handshakes with size and CRC32 via ``wtcaps``.
+
+        Returns ``None`` when the board runs older firmware without ``wtcaps``
+        so callers can fall back to :meth:`captures_present`.
+        """
+        out = self.send("wtcaps", timeout=timeout, idle_timeout=None)
+        lowered = out.lower()
+        if "command not found" in lowered:
+            return None
+        if "WT_ERR" in out:
+            err_line = next((line.strip() for line in out.splitlines() if "WT_ERR" in line), out.strip())
+            raise BoardCommandError(err_line)
+        if "WT_CAPS_END" not in out and "WT_CAP " not in out:
+            return None
+        return parse_caps_output(out, remote_dir=remote_dir)
 
     def captures_present(self, *, remote_dir: str = HANDSHAKE_DIR) -> list[RemoteFile]:
         """Captures waiting on the board, without pulling them yet.
@@ -1227,7 +1297,8 @@ def open_first() -> BoardOpenResult:
         f"плата найдена на порту {candidates[0].port}, но не открылась — {details}."
         + (" Похоже, она занята: на ней уже идёт захват. Дождись конца "
            "или выключи и включи плату."
-           if any("не похож" in line for line in result.tried) else "")
+           if any("не печатает консоль Bruce" in line or "плата занята" in line
+                  for line in result.tried) else "")
     )
     return result
 

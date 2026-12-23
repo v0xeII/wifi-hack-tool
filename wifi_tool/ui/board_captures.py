@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,23 +29,60 @@ class StoredCapture:
         return f"{name} · EAPOL {len(self.report.eapol)} · PMKID {len(self.report.pmkid)}"
 
 
+def _crc32_hex(data: bytes) -> str:
+    return f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"
+
+
 def read_stored_captures(board, destination: Path) -> list[StoredCapture]:
-    """Read every saved file, refreshing local copies the board has changed."""
+    """Read every saved file, refreshing local copies the board has changed.
+
+    Uses ``wtcaps`` (name + size + CRC32) when the board supports it so
+    unchanged local files are skipped without re-downloading over 115200 baud
+    and downloaded files are verified against CRC32. Falls back to
+    ``captures_present()`` on older firmware.
+    """
     destination.mkdir(parents=True, exist_ok=True)
+    entries = None
+    manifest_fn = getattr(board, "list_captures_manifest", None)
+    if callable(manifest_fn):
+        try:
+            candidate = manifest_fn()
+            if isinstance(candidate, (list, tuple)):
+                entries = candidate
+        except bruce.BoardError:
+            entries = None
+    if entries is None:
+        entries = board.captures_present()
+
     captures = []
-    for entry in board.captures_present():
+    for entry in entries:
         capture = StoredCapture(entry.name)
         try:
             if Path(entry.name).name != entry.name or "\\" in entry.name:
                 raise bruce.BoardError("плата вернула некорректное имя файла")
-            data = board.read_file(entry.path, size=entry.size)
-            if entry.size and len(data) != entry.size:
-                raise bruce.BoardError(f"получено {len(data)} из {entry.size} байт")
             path = destination / entry.name
-            if not path.exists() or path.read_bytes() != data:
-                temporary = path.with_name(path.name + ".part")
-                temporary.write_bytes(data)
-                temporary.replace(path)
+            raw_crc = getattr(entry, "crc32", "")
+            expected_crc = raw_crc if isinstance(raw_crc, str) else ""
+            use_cached = False
+            if expected_crc and path.is_file():
+                try:
+                    cached = path.read_bytes()
+                    if (not entry.size or len(cached) == entry.size) and _crc32_hex(cached) == expected_crc:
+                        use_cached = True
+                except OSError:
+                    use_cached = False
+            if not use_cached:
+                data = board.read_file(entry.path, size=entry.size)
+                if entry.size and len(data) != entry.size:
+                    raise bruce.BoardError(f"получено {len(data)} из {entry.size} байт")
+                if expected_crc and _crc32_hex(data) != expected_crc:
+                    raise bruce.BoardError(
+                        f"ошибка CRC32 для {entry.name}: получено {_crc32_hex(data)}, ожидалось {expected_crc}"
+                    )
+                if not path.exists() or path.read_bytes() != data:
+                    temporary = path.with_name(path.name + ".part")
+                    temporary.write_bytes(data)
+                    temporary.replace(path)
             capture.path = path
             capture.report = hc22000.convert(path)
         except (bruce.BoardError, hc22000.CaptureFormatError, OSError) as exc:

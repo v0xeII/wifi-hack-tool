@@ -390,6 +390,12 @@ _SNAP_EAPOL = b"\xaa\xaa\x03\x00\x00\x00\x88\x8e"
 #: capture tool has just appended tells the capture loop that something
 #: happened, without decoding a frame.
 EAPOL_KEY_SIGNATURE = _SNAP_EAPOL + b"\x01\x03"
+#: All supported EAPOL-Key frame signatures: 802.1X versions 1, 2, and 3.
+EAPOL_KEY_SIGNATURES = (
+    _SNAP_EAPOL + b"\x01\x03",
+    _SNAP_EAPOL + b"\x02\x03",
+    _SNAP_EAPOL + b"\x03\x03",
+)
 
 #: Chunk size for the signature search. The file is still being written while it
 #: is read, so the search is incremental rather than whole-file.
@@ -419,9 +425,10 @@ def first_key_frame(path: str | Path, start: int = 0) -> int | None:
             while True:
                 chunk = fh.read(_SCAN_CHUNK)
                 window = carry + chunk
-                found = window.find(EAPOL_KEY_SIGNATURE)
-                if found >= 0:
-                    return pos - len(carry) + found
+                hits = [idx for sig in EAPOL_KEY_SIGNATURES
+                        if (idx := window.find(sig)) >= 0]
+                if hits:
+                    return pos - len(carry) + min(hits)
                 if not chunk:
                     return None
                 pos += len(chunk)
@@ -453,12 +460,16 @@ class EapolKey:
 
     @property
     def is_message1(self) -> bool:
-        # 0x0080 = encrypted key data, 0x0100 = MIC present
+        # 0x0080 = Key ACK, 0x0100 = Key MIC, 0x0200 = Secure
         return bool(self.key_info & 0x0080) and not bool(self.key_info & 0x0100)
 
     @property
     def is_message2(self) -> bool:
-        return bool(self.key_info & 0x0100) and not bool(self.key_info & 0x0080)
+        return (
+            bool(self.key_info & 0x0100)
+            and not bool(self.key_info & 0x0080)
+            and not bool(self.key_info & 0x0200)
+        )
 
     @property
     def is_message3(self) -> bool:
@@ -466,7 +477,11 @@ class EapolKey:
 
     @property
     def is_message4(self) -> bool:
-        return not bool(self.key_info & 0x0100) and not bool(self.key_info & 0x0080)
+        return (
+            bool(self.key_info & 0x0100)
+            and not bool(self.key_info & 0x0080)
+            and bool(self.key_info & 0x0200)
+        )
 
     @property
     def has_mic(self) -> bool:
@@ -513,20 +528,40 @@ def _rfc3394_pmkid_count(rsn_ie: bytes) -> int:
 
 
 def _pmkids(rsn_ie: bytes) -> List[bytes]:
+    out: List[bytes] = []
+    # 1. IEEE 802.11i EAPOL-Key M1 Vendor-Specific PMKID KDE:
+    #    0xDD | len (>= 20) | 00:0f:ac (OUI) | 0x04 (PMKID KDE) | 16-byte PMKID
+    off = 0
+    n = len(rsn_ie)
+    while off + 2 <= n:
+        tag = rsn_ie[off]
+        length = rsn_ie[off + 1]
+        if tag == 0xDD and length == 0:
+            break
+        if off + 2 + length > n:
+            break
+        val = rsn_ie[off + 2 : off + 2 + length]
+        if tag == 0xDD and length >= 20 and val[:4] == b"\x00\x0f\xac\x04":
+            pmkid = val[4:20]
+            if any(pmkid) and pmkid not in out:
+                out.append(pmkid)
+        off += 2 + length
+    # 2. Fallback: raw RSN IE (tag 48) carrying a PMKID list.
     count = _rfc3394_pmkid_count(rsn_ie)
     if count <= 0:
-        return []
+        return out
     off = 2 + 2 + 4
     pairwise_count = struct.unpack_from("<H", rsn_ie, off)[0]
     off += 2 + 4 * pairwise_count
     akm_count = struct.unpack_from("<H", rsn_ie, off)[0]
     off += 2 + 4 * akm_count + 2 + 2
-    out = []
     for i in range(min(count, 16)):
         start = off + 16 * i
         if start + 16 > len(rsn_ie):
             break
-        out.append(rsn_ie[start : start + 16])
+        pmkid = rsn_ie[start : start + 16]
+        if pmkid not in out:
+            out.append(pmkid)
     return out
 
 
@@ -579,15 +614,14 @@ def _to_hex(raw: bytes) -> str:
 def _prf512(password: bytes, label: bytes, data: bytes) -> bytes:
     """The IEEE 802.11i pseudo-random function, SHA-1 variant.
 
-    ``P_hash`` over ``label || counter || data`` for as many HMACs as are asked
-    for. This is the derivation both the PTK and, from it, the key-confirmation
-    cipher come out of; anything that checks a WPA password checks it here.
+    ``PRF-512(PMK, label, data)`` iterates ``HMAC-SHA1(PMK, label || 0x00 ||
+    data || i)`` for ``i = 0, 1, 2, 3``.
     """
     out = b""
-    counter = b"\x00\x00\x00\x01"
+    i = 0
     while len(out) < 64:
-        out += hmac.new(password, label + counter + data, hashlib.sha1).digest()
-        counter = counter[:-1] + bytes([counter[-1] + 1])
+        out += hmac.new(password, label + b"\x00" + data + bytes([i]), hashlib.sha1).digest()
+        i += 1
     return out[:64]
 
 
@@ -631,7 +665,17 @@ def verify_password(password: str, check: MicCheck) -> bool:
     ptk = derive_ptk(pwd, check)
     if ptk is None:
         return False
-    computed = hmac.new(ptk[:16], check.eapol, hashlib.md5).digest()
+    # Key Descriptor Version is bits 0..2 of key_info (bytes 5..7 of the EAPOL
+    # frame): 1 = WPA1 (HMAC-MD5), 2 = WPA2-CCMP (HMAC-SHA1-128).
+    key_desc_ver = (
+        struct.unpack_from(">H", check.eapol, 5)[0] & 0x0007
+        if len(check.eapol) >= 7
+        else 2
+    )
+    if key_desc_ver == 1:
+        computed = hmac.new(ptk[:16], check.eapol, hashlib.md5).digest()
+    else:
+        computed = hmac.new(ptk[:16], check.eapol, hashlib.sha1).digest()[:16]
     return hmac.compare_digest(computed, check.mic)
 
 
@@ -732,13 +776,16 @@ def _handle_frame(
     has_htc = bool(fc1 & 0x20)
 
     if ftype == 0 and subtype in (0x05, 0x08, 0x00, 0x01):
-        # management frames carry the SSID -> learn the BSSID -> SSID mapping
-        if subtype in (0x08, 0x05):  # beacon / probe response: addr1 = BSSID
-            bssid, ie_off = frame[4:10], 24 + 12
-        elif subtype == 0x01:  # association response: addr1 = BSSID
-            bssid, ie_off = frame[4:10], 24 + 6
+        # management frames carry the SSID -> learn the BSSID -> SSID mapping.
+        # In IEEE 802.11 management frames addr3 (bytes 16:22) is the BSSID;
+        # fall back to addr2 (bytes 10:16) only if addr3 is broadcast.
+        addr2, addr3 = frame[10:16], frame[16:22]
+        if subtype in (0x08, 0x05):  # beacon / probe response: addr3 = BSSID
+            bssid, ie_off = (addr3 if addr3 != _BSSID_ADDR else addr2), 24 + 12
+        elif subtype == 0x01:  # association response: addr3 = BSSID
+            bssid, ie_off = (addr3 if addr3 != _BSSID_ADDR else addr2), 24 + 6
         else:  # association request: addr3 = BSSID
-            bssid, ie_off = frame[16:22], 24 + 4
+            bssid, ie_off = addr3, 24 + 4
         if bssid and bssid != _BSSID_ADDR:
             ssid_ie = _parse_ie_chain(frame, ie_off).get(0)
             if ssid_ie and ssid_ie != b"\x00":

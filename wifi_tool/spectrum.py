@@ -120,8 +120,19 @@ class SpectrumClient:
     def __init__(self, board) -> None:
         self.board = board
 
+    def _drain_board(self) -> None:
+        drain = getattr(self.board, "_drain", None)
+        if callable(drain):
+            drain()
+
+    def _wait_ready(self, initial: bytes = b"") -> None:
+        wait = getattr(self.board, "wait_ready", None)
+        if callable(wait):
+            wait(timeout=1.5, initial=initial.decode("utf-8", "replace"))
+
     def scan(self, sweeps: int = 12, timeout: float = 20.0) -> SpectrumResult:
         sweeps = max(1, min(40, int(sweeps)))
+        self._drain_board()
         self.board.write_raw(f"wtspectrum {sweeps}\r\n".encode())
         deadline = time.monotonic() + timeout
         buffer = b""
@@ -133,10 +144,15 @@ class SpectrumClient:
             while b"\n" in buffer:
                 line, buffer = buffer.split(b"\n", 1)
                 text = line.decode("utf-8", "replace").strip()
+                if "command not found" in text.lower():
+                    self._wait_ready(buffer)
+                    raise SpectrumError("прошивка стика не поддерживает wtspectrum")
                 if text.startswith("WT_ERR"):
+                    self._wait_ready(buffer)
                     raise SpectrumError(text)
                 parsed = parse_spectrum(text)
                 if parsed is not None:
+                    self._wait_ready(buffer)
                     return parsed
         raise SpectrumError("плата не ответила на wtspectrum (nRF24 не найден или занят SPI)")
 
@@ -145,6 +161,7 @@ class SpectrumClient:
         if not 1 <= channel <= len(WIFI_CHANNELS):
             raise ValueError(f"канал {channel} не входит в 1..13")
         seconds = max(1, min(120, int(seconds)))
+        self._drain_board()
         self.board.write_raw(f"wtdeauth {channel} {seconds}\r\n".encode())
         deadline = time.monotonic() + (timeout if timeout is not None else seconds + 20.0)
         buffer = b""
@@ -156,9 +173,14 @@ class SpectrumClient:
             while b"\n" in buffer:
                 line, buffer = buffer.split(b"\n", 1)
                 text = line.decode("utf-8", "replace").strip()
+                if "command not found" in text.lower():
+                    self._wait_ready(buffer)
+                    raise SpectrumError("прошивка стика не поддерживает wtdeauth")
                 if text.startswith("WT_ERR"):
+                    self._wait_ready(buffer)
                     raise SpectrumError(text)
                 parsed = parse_deauth(text)
                 if parsed is not None:
+                    self._wait_ready(buffer)
                     return parsed
         raise SpectrumError("плата не ответила на wtdeauth")

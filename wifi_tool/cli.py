@@ -138,6 +138,50 @@ def _strip_self_path(argv: list[str]) -> list[str]:
     return [a for a in argv if os.path.normcase(os.path.abspath(a)) != self_path]
 
 
+def _run_doctor(argv: list[str]) -> int:
+    import json
+    from . import doctor
+
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    parser = argparse.ArgumentParser(prog="wifi-tool --doctor", description="Диагностика окружения")
+    parser.add_argument("--json", action="store_true", help="вывести диагностику в JSON")
+    opts = parser.parse_args(argv)
+    data = doctor.collect_diagnostics()
+    if opts.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(doctor.format_diagnostics(data))
+    return 0
+
+
+def _run_export_loot(argv: list[str]) -> int:
+    from . import exporter, loot
+
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    parser = argparse.ArgumentParser(prog="wifi-tool --export-loot", description="Экспорт найденных ключей")
+    parser.add_argument("path", type=Path, help="путь к файлу отчёта (.md, .json, .csv)")
+    parser.add_argument("--format", choices=("md", "json", "csv"), default=None,
+                        help="формат (по умолчанию по расширению файла)")
+    parser.add_argument("--redact", action="store_true", help="скрыть пароли в отчёте")
+    opts = parser.parse_args(argv)
+    fmt = opts.format
+    if not fmt:
+        suffix = opts.path.suffix.lower()
+        fmt = "json" if suffix == ".json" else ("csv" if suffix == ".csv" else "md")
+    entries = loot.load_entries(include_potfile=True)
+    out = exporter.export_loot(entries, opts.path, fmt=fmt, redact=bool(opts.redact))
+    print(f"Экспортировано записей: {len(entries)} -> {out}")
+    return 0
+
+
 def main() -> int:
     argv = _strip_self_path(sys.argv[1:])
     # ``wifi-tool --agent ...`` (or ``agent ...``) hands the run to the
@@ -147,6 +191,10 @@ def main() -> int:
     if argv and argv[0] in ("--agent", "agent"):
         from .agent import main as agent_main
         return agent_main(argv[1:])
+    if argv and argv[0] in ("--doctor", "doctor"):
+        return _run_doctor(argv[1:])
+    if argv and argv[0] in ("--export-loot", "export-loot"):
+        return _run_export_loot(argv[1:])
     opts = _parse_args(argv)
     controller.configure_cracking(opts["crack_options"])
     # Answered on the command line means answered: the choice is stored now, so

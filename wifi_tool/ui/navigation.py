@@ -25,6 +25,7 @@ LABELS = {
     "result": "Результат",
     "finder": "Поиск устройства",
     "spectrum": "Спектр 2.4 ГГц",
+    "loot": "Найденные ключи",
 }
 
 #: The whole navigation surface: exactly three screens. Every phase is a view
@@ -33,7 +34,7 @@ LABELS = {
 PAGES = ("home", "network", "settings")
 PAGE_LABELS = {"home": "Главная", "network": "Сеть", "settings": "Настройки"}
 PAGE_OF = {
-    "start": "home", "scan": "home", "saved": "home", "spectrum": "home",
+    "start": "home", "scan": "home", "saved": "home", "spectrum": "home", "loot": "home",
     "audit": "network", "capture_targets": "network", "crack": "network",
     "result": "network", "finder": "network",
     "crack_form": "settings", "method_help": "settings",

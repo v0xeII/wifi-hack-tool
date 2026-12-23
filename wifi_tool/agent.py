@@ -79,21 +79,24 @@ def _channels_for(target: Network, networks: Sequence[Network]) -> list[int]:
 
 
 def find_saved_capture(network: Network, directory: Path) -> Path | None:
-    """Newest capture in ``directory`` whose file name carries this BSSID."""
+    """Newest capture in ``directory`` matching this BSSID by name or content."""
+    if not directory.is_dir():
+        return None
     compact = (network.bssid or "").replace(":", "").replace("-", "").lower()
-    if len(compact) != 12 or not directory.is_dir():
-        return None
-    matches: list[Path] = []
-    for path in directory.iterdir():
-        if not path.is_file() or path.suffix.lower() not in CAPTURE_SUFFIXES:
-            continue
-        stem = path.stem.lower().replace(":", "").replace("-", "")
-        if compact in stem:
-            matches.append(path)
-    if not matches:
-        return None
-    matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return matches[0]
+    if len(compact) == 12:
+        matches: list[Path] = []
+        for path in directory.iterdir():
+            if not path.is_file() or path.suffix.lower() not in CAPTURE_SUFFIXES:
+                continue
+            stem = path.stem.lower().replace(":", "").replace("-", "")
+            if compact in stem:
+                matches.append(path)
+        if matches:
+            matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return matches[0]
+    from . import capture_index
+
+    return capture_index.find_for(network.bssid or "", network.ssid or "", captures_dir=directory)
 
 
 def _unsupported_note(network: Network) -> str:
@@ -427,7 +430,7 @@ def format_text(payload: dict[str, Any]) -> str:
         lines.append(
             f"  BSSID: {entry.get('bssid')}  каналы: "
             f"{','.join(str(c) for c in entry.get('channels', []))}  "
-            f"сигнал: {entry.get('signal')} dBm  защита: "
+            f"сигнал: {entry.get('signal')}%  защита: "
             f"{entry.get('auth') or '?'} / {entry.get('protection') or '?'}"
         )
         if entry.get("password") is not None:
@@ -486,6 +489,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="не печатать прогресс в stderr")
     parser.add_argument("--output", type=Path,
                         help="сохранить вывод в файл")
+    parser.add_argument("--report", type=Path,
+                        help="экспортировать отчёт в md/json/csv (по расширению файла)")
     return parser
 
 
@@ -519,6 +524,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.output.write_text(rendered, encoding="utf-8")
         except OSError as exc:
             print(f"Не удалось сохранить {args.output}: {exc}", file=sys.stderr)
+    if getattr(args, "report", None):
+        from . import exporter
+
+        suffix = args.report.suffix.lower()
+        fmt = "json" if suffix == ".json" else ("csv" if suffix == ".csv" else "md")
+        try:
+            exporter.export_agent_report(payload, args.report, fmt=fmt)
+        except (OSError, ValueError) as exc:
+            print(f"Не удалось экспортировать отчёт {args.report}: {exc}", file=sys.stderr)
     return 0 if payload.get("ok") else 1
 
 

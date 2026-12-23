@@ -2127,12 +2127,17 @@ def _show_completed_result(result: CrackResult, request: RunRequest | None = Non
         result = replace(result, log=list(state.log.peek()))
     if request is not None:
         result = replace(result, request=request)
+    try:
+        from .. import loot
+        loot.record_result(result)
+    except Exception:
+        pass
     state.last_result.set(result)
     state.result.set(result)
     state.revealed_secret.set(None)
     state.log_scroll.set(0)
     focus = dict(state.control_focus.peek())
-    focus.pop("result", None)
+    focus.pop("network_result", None)
     state.control_focus.set(focus)
     navigation.replace("result")
 
