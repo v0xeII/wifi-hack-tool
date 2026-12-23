@@ -88,7 +88,7 @@ def test_parse_capabilities_with_and_without_telemetry() -> None:
     wt_new = (
         "WT_INFO board=M5StickC Plus2 heap=123456 psram=2000000 flash=8388608 "
         "bat=87 uptime=420 fs_free=1500000 api=2 "
-        "caps=scan,clients,wep,capture,find,spectrum,deauth,deauthap,caps "
+        "caps=scan,clients,wep,capture,pmkid,find,spectrum,deauth,deauthap,caps "
         "build=Dec 23 2026 16:00:00\n"
     )
     caps = bruce.parse_capabilities("Bruce 1.17\nDevice: M5StickC Plus2\n", wt_new)
@@ -98,6 +98,7 @@ def test_parse_capabilities_with_and_without_telemetry() -> None:
     assert caps.uptime == 420
     assert caps.fs_free == 1500000
     assert caps.supports("caps")
+    assert caps.supports("pmkid")
     assert caps.supports("scan")
 
     # Backwards compatibility: older firmware without bat/uptime/fs_free.
@@ -132,25 +133,30 @@ def test_parse_caps_output() -> None:
 
 def test_capture_line_buffered_split_chunks() -> None:
     board = bruce.Board(bruce.BoardInfo(port="COM99"))
-    # Split `clients=3 eapol=2 msg1=1` across two separate USB chunks!
+    # Split `clients=3 eapol=2 msg1=1 pmkid=1` across separate USB chunks!
     board._serial = _FakeSerial([
         b"Target BSSID: AA:BB:CC:DD:EE:FF\r\nclie",
         b"nts=3 eap",
-        b"ol=2 msg1=1\r\n",
-        b"Saved HS_aabbccddeeff_Test.pcap\r\n",
+        b"ol=2 msg1=1 pmk",
+        b"id=1\r\n",
+        b"Saved PMKID /BrucePCAP/handshakes/HS_aabbccddeeff_Test.pcap\r\n",
     ])
     seen_clients: list[tuple[int, int]] = []
+    seen_pmkid: list[int] = []
     seen_lines: list[str] = []
     out = board._run_until_capture_ends(
         "capturehandshake -mac AA:BB:CC:DD:EE:FF -ssid Test -channel 6",
         timeout=3.0,
         on_output=seen_lines.append,
         on_clients=lambda c, e: seen_clients.append((c, e)),
+        on_pmkid=seen_pmkid.append,
     )
     assert seen_clients == [(3, 2)], f"expected split clients/eapol parsed, got {seen_clients}"
+    assert seen_pmkid == [1], f"expected split pmkid=1 parsed, got {seen_pmkid}"
     assert any("clients=3 eapol=2" in line for line in seen_lines), seen_lines
     assert "HS_aabbccddeeff_Test.pcap" in out
-    print("capture line-buffered RX: ok")
+    assert bruce.Board.capture_saved(b"Saved PMKID /BrucePCAP/handshakes/test.pcap\n")
+    print("capture line-buffered RX + PMKID telemetry: ok")
 
 
 def test_open_first_busy_hint() -> None:

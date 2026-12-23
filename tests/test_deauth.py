@@ -161,7 +161,10 @@ class KickerTests(unittest.TestCase):
             frames, note = deauth.run(iface(), BSSID, seconds=0.05, interval=0.01)
         self.assertGreaterEqual(frames, deauth.BURST, "no burst left the adapter")
         self.assertEqual(len(handle.frames), frames)
-        self.assertEqual(len(set(handle.frames)), 1, "the bursts differ between themselves")
+        # Frames share identical headers/reason outside the incrementing 12-bit seq (bytes 22..24).
+        self.assertEqual(len({f[:22] + f[24:] for f in handle.frames}), 1, "the bursts differ outside seq")
+        seqs = [int.from_bytes(f[22:24], "little") >> 4 for f in handle.frames]
+        self.assertEqual(seqs, [i & 0x0FFF for i in range(len(handle.frames))])
         self.assertEqual(note, "")
         self.assertTrue(handle.closed, "the handle was left open")
 

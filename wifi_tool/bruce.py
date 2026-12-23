@@ -72,6 +72,7 @@ STOP_TOKEN = b"\r\nbrkcap\r\n"
 #: The capture loop's status line: how many devices it has heard on the target,
 #: how many EAPOL messages have arrived, and whether message 1 has been seen.
 _CLIENTS_RE = re.compile(r"clients=(?P<clients>\d+)\s+eapol=(?P<eapol>\d+)")
+_PMKID_RE = re.compile(r"\bpmkid=(?P<pmkid>\d+)\b")
 
 #: How long to wait for the ready prompt before giving up on a command. Long
 #: enough for ``ls`` on flash, short enough that a wedged board does not hang the
@@ -991,7 +992,8 @@ class Board:
     def start_capture(self, bssid: str, channel: int, *, ssid: str = "",
                       timeout: float = DEFAULT_TIMEOUT,
                       on_output: Callable[[str], None] | None = None,
-                      on_clients: Callable[[int, int], None] | None = None) -> str:
+                      on_clients: Callable[[int, int], None] | None = None,
+                      on_pmkid: Callable[[int], None] | None = None) -> str:
         """Ask the board to capture a handshake for ``bssid``, deauthing as it goes.
 
         ``capture_handshake`` in the firmware turns the interface promiscuous,
@@ -1036,7 +1038,8 @@ class Board:
         line = f"capturehandshake -mac {mac} -ssid {name} -channel {channel}"
         return self._run_until_capture_ends(line, timeout=timeout,
                                             on_output=on_output,
-                                            on_clients=on_clients)
+                                            on_clients=on_clients,
+                                            on_pmkid=on_pmkid)
 
     # The firmware names the file it just wrote, and that name is on the wire
         # before any of the prose below. Matching on it is what lets a capture be
@@ -1058,6 +1061,7 @@ class Board:
         "Check /BrucePCAP/handshakes",
         "handshake captured",
         "handshake saved",
+        "saved pmkid",
         "saved to",
     )
 
@@ -1092,7 +1096,8 @@ class Board:
 
     def _run_until_capture_ends(self, line: str, *, timeout: float,
                                 on_output: Callable[[str], None] | None = None,
-                                on_clients: Callable[[int, int], None] | None = None) -> str:
+                                on_clients: Callable[[int, int], None] | None = None,
+                                on_pmkid: Callable[[int], None] | None = None) -> str:
         """Send ``line`` and read until the board has the capture.
 
         Returns as soon as the board says the file is written. Staying until the
@@ -1131,6 +1136,9 @@ class Board:
             if on_clients is not None:
                 for report in _CLIENTS_RE.finditer(text):
                     on_clients(int(report.group("clients")), int(report.group("eapol")))
+            if on_pmkid is not None:
+                for report in _PMKID_RE.finditer(text):
+                    on_pmkid(int(report.group("pmkid")))
             if on_output is not None:
                 for entry in _loggable(text):
                     on_output(entry)

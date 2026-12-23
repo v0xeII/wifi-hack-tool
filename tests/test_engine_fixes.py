@@ -249,6 +249,82 @@ class DeauthFrameAndRadiotapTests(unittest.TestCase):
         self.assertEqual(len(rec_raw.frames[0]), 26)
         self.assertEqual(rec_raw.frames[0][0], 0xC0)
 
+    def test_sequence_number_increments_and_wraps_12bit(self):
+        class Recorder:
+            def __init__(self) -> None:
+                self.frames: list[bytes] = []
+
+            def send(self, data: bytes) -> int:
+                self.frames.append(data)
+                return len(data)
+
+        rec = Recorder()
+        kicker = deauth.Kicker(handle=rec, datalink=105, seq=0x0FFE)
+        sent = deauth.send(kicker, "aa:bb:cc:dd:ee:ff", count=4)
+        self.assertEqual(sent, 4)
+        seqs = [struct.unpack_from("<H", f, 22)[0] >> 4 for f in rec.frames]
+        self.assertEqual(seqs, [0x0FFE, 0x0FFF, 0x0000, 0x0001])
+        self.assertEqual(kicker.seq, 0x0002)
+
+    def test_bidirectional_unicast_deauth_sends_both_directions(self):
+        class Recorder:
+            def __init__(self) -> None:
+                self.frames: list[bytes] = []
+
+            def send(self, data: bytes) -> int:
+                self.frames.append(data)
+                return len(data)
+
+        rec = Recorder()
+        kicker = deauth.Kicker(handle=rec, datalink=105)
+        sent = deauth.send(
+            kicker, "aa:bb:cc:dd:ee:ff", count=1, clients=("11:22:33:44:55:66",)
+        )
+        # 1 broadcast (AP->FF) + 2 unicast (AP->STA and STA->AP)
+        self.assertEqual(sent, 3)
+        self.assertEqual(len(rec.frames), 3)
+        ap_b = bytes.fromhex("aabbccddeeff")
+        sta_b = bytes.fromhex("112233445566")
+        # Frame 0: broadcast AP -> FF:FF:FF:FF:FF:FF
+        self.assertEqual((rec.frames[0][4:10], rec.frames[0][10:16], rec.frames[0][16:22]),
+                         (BROADCAST, ap_b, ap_b))
+        # Frame 1: unicast AP -> STA
+        self.assertEqual((rec.frames[1][4:10], rec.frames[1][10:16], rec.frames[1][16:22]),
+                         (sta_b, ap_b, ap_b))
+        # Frame 2: unicast STA -> AP
+        self.assertEqual((rec.frames[2][4:10], rec.frames[2][10:16], rec.frames[2][16:22]),
+                         (ap_b, sta_b, ap_b))
+        # Sequence numbers increment across all 3 frames
+        seqs = [struct.unpack_from("<H", f, 22)[0] >> 4 for f in rec.frames]
+        self.assertEqual(seqs, [0, 1, 2])
+
+    def test_dlt_163_avs_is_rejected_by_open_kicker(self):
+        from unittest.mock import patch
+        from wifi_tool.capturer import Interface
+
+        class FakeAvsHandle:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def datalink(self) -> int:
+                return 163
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeNative:
+            def ismonitor(self) -> bool:
+                return True
+
+        self.assertNotIn(163, deauth.RAW_DOT11_DLT)
+        self.assertEqual(deauth.RAW_DOT11_DLT, frozenset({105, 127}))
+        handle = FakeAvsHandle()
+        iface = Interface(1, "Wi-Fi", capture_id=r"\Device\NPF_{12345678-1234-1234-1234-1234567890AB}")
+        with patch.object(deauth, "_scapy", return_value=(lambda d, monitor=False: handle, lambda d: FakeNative())):
+            with self.assertRaises(deauth.InjectionUnavailable):
+                deauth.open_kicker(iface)
+        self.assertTrue(handle.closed)
+
 
 class AutoMaskCandidatesTests(unittest.TestCase):
     def test_stage_candidates_handles_all_hashcat_charsets(self):
